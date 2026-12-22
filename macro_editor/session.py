@@ -10,6 +10,7 @@ from .tools import fit
 
 WORK_WIDTH = 1800
 VIEW_WIDTH = 1500
+SHARP_WIDTH = 3200
 
 
 class Session:
@@ -77,6 +78,16 @@ class Session:
 
     def view_alpha(self):
         return (np.clip(fit(self.alpha, self.view_size), 0, 1) * 255 + .5).astype(np.uint8)
+
+    def sharp_layers(self, look):
+        """(insect, background, alpha, original) with the fine detail, for the version open in the editor. uint8."""
+        w, h = self.size
+        k = min(1, SHARP_WIDTH / w)
+        photo = np.clip(fit(self.full, (round(w * k), round(h * k))), 0, 1)
+        a, f, b = subject.upscale_layers(photo, self.alpha, self.f, self.b)
+        focus = np.clip(fit(self.focus, a.shape[::-1]), 0, 1)
+        layers = looks.render_layers(a, f, b, focus, looks.LOOKS[look], self.stats)
+        return (*layers, *((x * 255 + .5).astype(np.uint8) for x in (a, photo)))
 
     def preview(self, look, cropped=True, edit=None, spots=()):
         g = edit.geometry if edit else edits.Geometry(self.crop(look) if cropped else (0, 0, 1, 1))

@@ -49,6 +49,8 @@ def worker(pipe):
                 for look in LOOKS:
                     report("view", (look, session.view_layers(look)))
                 result = None
+            elif kind == "sharpen":
+                result = session.sharp_layers(args["look"])
             else:
                 result = session.export_to(args["look"], args["target"], edit=args["edit"], spots=args["spots"],
                                            progress=lambda x: report("save", int(x * 100)))

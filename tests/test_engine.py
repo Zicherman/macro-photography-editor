@@ -256,3 +256,31 @@ def test_flaws_are_covered_in_the_full_size_file(tmp_path):
     out = s.render_full("natural", edit=e, spots=[spot])
     assert out.shape[:2] == (1200, 1800)
     assert np.abs(out[180, 220].astype(int) - out[260, 420]).max() < 25
+
+
+def test_strips_give_the_same_picture():
+    r = np.random.default_rng(2)
+    front, back = (cv2.GaussianBlur(r.integers(0, 255, (700, 900, 3), np.uint8), (0, 0), 1) for _ in "ab")
+    alpha = np.zeros((700, 900), np.uint8)
+    cv2.circle(alpha, (450, 350), 200, 255, -1, cv2.LINE_AA)
+    e = edits.new_edit((0, 0, 1, 1), edits.Eye(.5, .5, .05, .03, 20))
+    for values in ({}, {"light": 30, "sharp": 40, "blur": 50, "warmth": 10}):
+        e.areas[1].values.update(values)
+        whole = edits.compose(front, back, alpha, e)
+        parts = edits.compose_strips(front, back, alpha, e, [], lambda: False)
+        assert np.abs(whole.astype(int) - parts).max() <= 2
+    assert edits.compose_strips(front, back, alpha, e, [], lambda: True) is None
+
+
+def test_edit_keeps_white_white_and_fine_detail():
+    r = np.random.default_rng(3)
+    light = cv2.GaussianBlur(r.normal(0, 1, (400, 1800)).astype(np.float32), (0, 0), 1)
+    photo = np.clip(.9 + .04 * light / light.std(), 0, 1)[..., None] * np.float32([.985, .99, 1])
+    ones = np.ones(photo.shape[:2], np.float32)
+    s = looks.Stats(0., 1., 0., (0., 0., 1., 1.))
+    fine = lambda x: np.std(x - cv2.GaussianBlur(x, (0, 0), 2))
+    for name, look in looks.LOOKS.items():
+        out = looks.insect(photo, ones, look, s, 1.)
+        a, b = (cv2.cvtColor(x.astype(np.float32), cv2.COLOR_RGB2LAB) for x in (photo, out))
+        assert fine(b[..., 0]) > .9 * fine(a[..., 0]), name
+        assert np.hypot(b[..., 1], b[..., 2]).mean() < 1.25 * np.hypot(a[..., 1], a[..., 2]).mean() + .3, name

@@ -394,11 +394,24 @@ class Window(QMainWindow):
         elif shot and not shot.error and len(shot.views) < len(LOOKS):
             shot.busy, shot.stage = True, ""
             self.working = (self.engine.send("analyse", path=shot.path, fix=shot.fix), "analyse", shot)
+        elif self.pages.currentIndex() == 2 and shot is self.editor.shot and self.editor.sharp is None and not self.editor.sharp_failed:
+            self.working = (self.engine.send("sharpen", path=shot.path, fix=shot.fix, look=self.editor.look), "sharpen", (shot, self.editor.look))
 
     def on_message(self, kind, task, a, b):
         if not self.working or self.working[0] != task:
             return
         _, job, shot = self.working
+        if job == "sharpen":
+            if kind == "step":
+                return
+            self.working = None
+            here = self.pages.currentIndex() == 2 and shot[0] is self.editor.shot and shot[1] == self.editor.look and len(shot[0].views) == len(LOOKS)
+            if here and kind == "done":
+                self.editor.load_sharp(a)
+            elif here:
+                self.editor.sharp_failed = True     # the smaller picture stays; do not ask again and again
+            self.next_task()
+            return
         if kind == "step":
             if job == "save":
                 if a == "save":
@@ -496,6 +509,7 @@ class Window(QMainWindow):
             e.geometry.ratio = "original" if whole or not LOOKS[look].portrait else "4:5"
         self.editor.open(shot, look, shot.edits[look])
         self.pages.setCurrentIndex(2)
+        self.next_task()
 
     def edit_changed(self):
         shot = self.shot()

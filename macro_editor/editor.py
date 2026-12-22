@@ -30,7 +30,8 @@ class Canvas(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.pic, self.mode = None, "view"
+        self.pic, self.mode = None, "view"     # pic: rgb pixels
+        self.drawn, self.drawn_size = None, None
         self.zoom, self.shift = 1., QPointF(0, 0)
         self.brush, self.erase, self.ink = .03, False, QColor(255, 60, 60, 130)
         self.points, self.under = [], None
@@ -47,8 +48,8 @@ class Canvas(QWidget):
         if self.pic is None:
             return QRectF()
         pad = 14 if self.mode == "crop" else 0
-        k = min((self.width() - 2 * pad) / self.pic.width(), (self.height() - 2 * pad) / self.pic.height()) * self.zoom
-        w, h = self.pic.width() * k, self.pic.height() * k
+        k = min((self.width() - 2 * pad) / self.pic.shape[1], (self.height() - 2 * pad) / self.pic.shape[0]) * self.zoom
+        w, h = self.pic.shape[1] * k, self.pic.shape[0] * k
         return QRectF((self.width() - w) / 2 + self.shift.x(), (self.height() - h) / 2 + self.shift.y(), w, h)
 
     def share(self, pos):
@@ -70,8 +71,16 @@ class Canvas(QWidget):
             self.setCursor(Qt.CursorShape.CrossCursor if mode in ("paint", "eye", "spot") else Qt.CursorShape.ArrowCursor)
 
     def show_picture(self, pic):
-        self.pic = pic
+        self.pic, self.drawn = pic, None
         self.update()
+
+    def _pixels(self, a):
+        """The picture at the size of the screen's own dots, so shrinking keeps it crisp."""
+        w, h = (max(round(v * self.devicePixelRatioF()), 1) for v in (a.width(), a.height()))
+        size = (w, h) if w < self.pic.shape[1] else None
+        if self.drawn is None or size != self.drawn_size:
+            self.drawn, self.drawn_size = pixmap(cv2.resize(self.pic, size, interpolation=cv2.INTER_AREA) if size else self.pic), size
+        return self.drawn
 
     # ---- drawing
 
@@ -82,7 +91,11 @@ class Canvas(QWidget):
         if self.pic is None:
             return
         a = self.area()
-        p.drawPixmap(a, self.pic, QRectF(self.pic.rect()))
+        pic = self._pixels(a)
+        if self.drawn_size:   # whole dots, or the last step would blur it again
+            k = self.devicePixelRatioF()
+            a = QRectF(round(a.x() * k) / k, round(a.y() * k) / k, pic.width() / k, pic.height() / k)
+        p.drawPixmap(a, pic, QRectF(pic.rect()))
         if self.under is not None:
             p.drawPixmap(a, self.under, QRectF(self.under.rect()))
         if self.mode == "paint":
@@ -336,17 +349,17 @@ class Canvas(QWidget):
 
 
 class _Done(QObject):
-    ready = Signal(int, object)
+    ready = Signal(object, object)
 
 
 class _Compose(QRunnable):
-    def __init__(self, number, layers, edit, spots):
+    def __init__(self, layers, edit, spots, sharp, stop):
         super().__init__()
-        self.args, self.number, self.done = (*layers, edit, spots), number, _Done()
+        self.layers, self.args, self.sharp, self.stop, self.done = layers, (*layers, edit, spots), sharp, stop, _Done()
         self.setAutoDelete(False)
 
     def run(self):
-        self.done.ready.emit(self.number, edits.compose(*self.args))
+        self.done.ready.emit(self, edits.compose_strips(*self.args, self.stop) if self.sharp else edits.compose(*self.args))
 
 
 class Slider(QSlider):
@@ -446,13 +459,17 @@ class Editor(QWidget):
         super().__init__()
         self.shot = self.look = self.edit = None
         self.live = self.small = None
+        self.sharp = self.sharp_original = None   # the same layers in fine detail; they arrive a moment later
+        self.sharp_failed = False
         self.selected, self.tab, self.task, self.painting = "all", 0, None, None
         self.fix_strokes, self.busy = [], False
         self.past, self.future, self.saved = [], [], None
         self.pool = QThreadPool()
         self.pool.setMaxThreadCount(1)
-        self.number, self.running, self.stale, self.full = 0, None, False, None
+        self.running, self.stale, self.full = None, False, None
         self.comparing = False
+        self.calm = QTimer(self, singleShot=True, interval=180)   # fine detail once the hand rests
+        self.calm.timeout.connect(self.render_sharp)
         self._build()
 
     # ---- layout
@@ -690,6 +707,8 @@ class Editor(QWidget):
     def load_layers(self):
         s = self.shot
         self.live = (*s.views[self.look], s.alpha)
+        self.sharp = self.sharp_original = None
+        self.sharp_failed = False
         k = min(1, LIVE_WIDTH / s.alpha.shape[1])
         size = round(s.alpha.shape[1] * k), round(s.alpha.shape[0] * k)
         self.small = tuple(cv2.resize(x, size, interpolation=cv2.INTER_AREA) for x in self.live)
@@ -697,6 +716,12 @@ class Editor(QWidget):
         self.canvas.fit()
         self.refresh()
         self.render()
+
+    def load_sharp(self, layers):
+        self.sharp, self.sharp_original = tuple(layers[:3]), layers[3]
+        self.calm.start()
+        if self.comparing:
+            self.refresh_canvas()
 
     # ---- history
 
@@ -962,22 +987,31 @@ class Editor(QWidget):
 
     def render(self):
         """Compose off the window's thread; while one runs, only the newest request waits."""
+        self.calm.start()
         if self.running:
             self.stale = True
             return
-        self.number += 1
-        job = _Compose(self.number, self.small, copy.deepcopy(self.edit), list(self.shot.spots))
-        self.running, self.stale = job, False
+        self._start(self.small, False)
+
+    def render_sharp(self):
+        if self.running:
+            self.calm.start()
+        elif self.edit is not None:
+            self._start(self.sharp or self.live, True)
+
+    def _start(self, layers, sharp):
+        self.stale = False
+        job = self.running = _Compose(layers, copy.deepcopy(self.edit), list(self.shot.spots), sharp, lambda: self.stale)
         job.done.ready.connect(self._rendered)
         self.pool.start(job)
 
-    def _rendered(self, number, rgb):
+    def _rendered(self, job, rgb):
         self.running = None
-        if self.shot and rgb.shape[:2] == self.small[2].shape:
+        if rgb is not None and any(job.layers is x for x in (self.small, self.live, self.sharp)):
             self.full = rgb
             self.refresh_canvas()
         if self.stale:
-            self.render()
+            self._start(self.small, False)
 
     def refresh(self):
         if self.edit is None:
@@ -1040,17 +1074,16 @@ class Editor(QWidget):
         c.under = None
         source = self.full
         if self.comparing:
-            h, w = self.small[2].shape
-            source = cv2.resize(self.shot.original, (w, h), interpolation=cv2.INTER_AREA)
+            source = self.shot.original if self.sharp_original is None else self.sharp_original
         if self.painting:
             c.set_mode("paint")
             c.brush, c.erase = self.pen_size.slider.value() / 1000, self.pen_mode.checkedId() == 1
-            c.show_picture(pixmap(source))
+            c.show_picture(source)
             c.under = self._tint(edits.paint(self.painting.strokes, self.small[2].shape[::-1], self.painting.soft))
         elif self.tab == 2:
             c.set_mode("paint")
             c.brush, c.erase = self.fix_size.slider.value() / 1000, self.fix_mode.checkedId() == 1
-            c.show_picture(pixmap(source))
+            c.show_picture(source)
             if not self.comparing:
                 m = self.small[2].astype(np.float32) / 255
                 new = self.fix_strokes[len(self.shot.fix):] if self.fix_strokes[:len(self.shot.fix)] == self.shot.fix else self.fix_strokes
@@ -1061,18 +1094,18 @@ class Editor(QWidget):
         elif self.tab == 3:
             c.set_mode("spot")
             c.spots, c.brush = self.shot.spots, self.spot_size.slider.value() / 500
-            c.show_picture(pixmap(source))
+            c.show_picture(source)
         elif self.tab == 1:
             c.set_mode("crop")
             c.rect, c.angle, c.shape_size, c.ratio = g.rect, g.angle, self.turned(), self.ratio_value()
-            c.show_picture(pixmap(edits.straighten(source, g)))
+            c.show_picture(edits.straighten(source, g))
         elif self.selected == "eye" and self.eye_pick.isChecked():
             c.set_mode("eye")
             c.eyes = self.edit.eyes
-            c.show_picture(pixmap(source))
+            c.show_picture(source)
         else:
             c.set_mode("view")
-            c.show_picture(pixmap(edits.place(source, g)))
+            c.show_picture(edits.place(source, g))
         self.fit_button.setEnabled(c.mode != "crop")
         c.update()
 

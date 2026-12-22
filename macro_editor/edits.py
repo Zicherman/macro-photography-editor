@@ -184,6 +184,25 @@ def compose(insect, background, alpha, edit=None, spots=()):
     return heal(_compose(insect, background, alpha, edit), spots)
 
 
+def compose_strips(insect, background, alpha, edit, spots, stop):
+    """compose() for a large picture, piece by piece. None when stop() turns true on the way."""
+    h, w = alpha.shape
+    tune = Tuner(edit, w, h) if edit and edit.changed else None
+    pad = int(45 * w / REF) + 8
+    out = np.empty((h, w, 3), np.uint8)
+    for y in range(0, h, 256):
+        if stop():
+            return None
+        end, a, z = min(y + 256, h), max(y - pad, 0), min(y + 256 + pad, h)
+        m = alpha[a:z].astype(np.float32)[..., None] / 255
+        if tune:
+            front, back = (tune(x[a:z].astype(np.float32) / 255, name, a) * 255 for x, name in ((insect, "insect"), (background, "background")))
+        else:
+            front, back = insect[a:z], background[a:z]
+        out[y:end] = np.clip(front * m + back * (1 - m) + .5, 0, 255)[y - a:end - a]
+    return heal(out, spots)
+
+
 def _compose(insect, background, alpha, edit):
     a = alpha.astype(np.float32)[..., None] / (255 if alpha.dtype == np.uint8 else 1)
     if edit is None or not edit.changed:

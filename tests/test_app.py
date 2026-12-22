@@ -311,3 +311,27 @@ def test_the_ellipse_can_be_dragged(window, tmp_path):
     drag(ends["turn", 1], centre + QPointF(0, 90))
     assert abs(e.angle - 90) < 4 and len(ed.edit.eyes) == 1
     assert one.eye[0] == e.x
+
+
+def test_editor_shows_fine_detail(window, tmp_path):
+    rgb = np.random.default_rng(1).integers(60, 190, (1500, 2400, 3), np.uint8)
+    path = tmp_path / "fine.png"
+    Image.fromarray(rgb).save(path)
+    window.add([path])
+    shot = window.shot()
+    window.wait(lambda: len(shot.views) == 4 and not shot.busy)
+    window.choose_look("natural")
+    window.open_editor()
+    ed = window.editor
+    window.wait(lambda: ed.sharp is not None and ed.full.shape[1] == 2400)
+    ed.set_value("light", 30)                         # a quick picture while the hand moves, then the fine one again
+    window.wait(lambda: ed.full.shape[1] == 1000)
+    window.wait(lambda: ed.full.shape[1] == 2400)
+    ed.compare(True)
+    assert np.array_equal(ed.canvas.pic, rgb)
+    ed.compare(False)
+    window.close_editor()
+    window.choose_look("rich")
+    window.open_editor()
+    assert ed.sharp is None                           # never the previous version's picture
+    window.wait(lambda: ed.sharp is not None)

@@ -31,7 +31,7 @@ class Look:
 LOOKS = {
     "natural": Look("טבעי", .10, .93, .10, .95, .10, .45, .8, .10, .25, 0),
     "drama": Look("דרמטי", .14, .40, .10, .62, .24, .75, 1.0, .30, .5, .55, .68),
-    "rich": Look("צבע עשיר", .15, .92, .45, 1.38, .28, .65, .9, .15, .35, .8, .8),
+    "rich": Look("צבע עשיר", .15, .92, .38, 1.2, .28, .65, .9, .15, .35, .8, .8),
     "closeup": Look("תקריב", .13, .74, .15, .85, .16, .95, 1.2, 0, .5, 0, .5, True),
 }
 
@@ -61,7 +61,7 @@ def measure(f, alpha) -> Stats:
     if len(s) < 50:
         s = light.ravel()
     lo, mid, hi = np.percentile(s, [.5, 50, 99.5])
-    return Stats(float(min(lo * .6, .05)), float(np.clip(.90 / max(hi, .3), .9, 1.08)),
+    return Stats(float(min(lo * .6, .05)), float(np.clip(.96 / max(hi, .3), .98, 1.08)),
                  float(np.clip((.62 - mid) / .25, 0, 1)), bounds(alpha))
 
 
@@ -75,26 +75,35 @@ def _rgb(light, a, b):
     return np.clip(cv2.cvtColor(x, cv2.COLOR_LAB2RGB), 0, 1)
 
 
+def _shoulder(x):
+    return np.where(x > .8, .8 + .16 * np.tanh((x - .8) / .16), x)
+
+
 def insect(f, focus, p: Look, s: Stats, k):
     light, a, b = _lab(f)
-    a, b = blur(a, 1.5 * k), blur(b, 1.5 * k)  # colour noise only
     light = np.clip((light - s.black) / (1 - s.black), 0, 1) * s.gain
     light = np.clip(light, 0, 1) ** (1 / (1 + p.lift * (.5 + 1.6 * s.protect)))
     d = light - blur(light, 22 * k)
     light = light + p.texture * (.35 + .65 * focus) * d * np.where(d > 0, .36, .55)
     x = np.clip(light, 0, 1)
     light = x + p.contrast * (x * x * (3 - 2 * x) - x) * .9
-    light = np.where(light > .8, .8 + .17 * np.tanh((light - .8) / .17), light).astype(np.float32)
+    # bright parts come down together, so what is drawn in them stays
+    base = blur(light.astype(np.float32), 3 * k)
+    light = (light + _shoulder(base) - base).astype(np.float32)
+    light = np.where(light > .94, .94 + .05 * np.tanh((light - .94) / .05), light).astype(np.float32)
     e = light - blur(light, 1.1 * k)
     light = light + np.clip(e * p.sharpen * 1.4, -.05, .035) * focus * smooth(.003, .015, blur(np.abs(e), 2 * k))
-    vivid = 1 + p.color * (1 - smooth(25, 65, np.hypot(a, b)))  # weak colours first; hue never moves
+    c = np.hypot(a, b)
+    vivid = 1 + p.color * smooth(4, 14, blur(c, 2 * k)) * (1 - smooth(25, 65, c))  # weak colours first, but white and grey stay so
     return _rgb(light, a * vivid, b * vivid)
 
 
 def backdrop(bg, p: Look, s: Stats, k, top, height, width):
     light, a, b = _lab(bg)
-    light = edge_smooth(light, max(4 * k, 1), .0036)
-    light = light + (blur(light, 9 * k) - light) * p.soften
+    calm = edge_smooth(light, max(4 * k, 1), .0036)
+    calm = calm + (blur(calm, 9 * k) - calm) * p.soften
+    fine = blur(np.abs(blur(light, .8 * k) - blur(light, 2.5 * k)), 10 * k)
+    light = calm + (light - calm) * smooth(.004, .011, fine)  # what is sharp there, like a leaf, stays sharp
     light = light * p.background
     limit = .62 * min(1, p.background + .12)
     light = np.where(light > limit, limit + (light - limit) * .45, light)  # calm bright patches
@@ -111,8 +120,14 @@ def render_layers(alpha, f, b, focus, p: Look, s: Stats):
     """The finished insect and background, still apart, as uint8."""
     h, w = alpha.shape
     k = w / REF
-    x = insect(f, focus, p, s, k), backdrop(b, p, s, k, 0, h, w)
-    return tuple((v * 255 + .5).astype(np.uint8) for v in x)
+    pad, step = int(80 * k) + 8, max(256, int(4_000_000 / w))
+    out = np.empty((h, w, 3), np.uint8), np.empty((h, w, 3), np.uint8)
+    for y in range(0, h, step):
+        end, a, z = min(y + step, h), max(y - pad, 0), min(y + step + pad, h)
+        parts = insect(f[a:z], focus[a:z], p, s, k), backdrop(b[a:z], p, s, k, a, h, w)
+        for o, v in zip(out, parts):
+            o[y:end] = v[y - a:end - a] * 255 + .5
+    return out
 
 
 def render(alpha, f, b, focus, p: Look, s: Stats, dtype=np.uint8, rows=None, progress=None, tune=None):
