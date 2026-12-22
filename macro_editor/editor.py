@@ -415,7 +415,7 @@ class Labeled(QWidget):
     moved = Signal(int)
     settled = Signal()
 
-    def __init__(self, name, low, high, unit="", zero=0):
+    def __init__(self, name, low, high, unit="", zero=0, steps=False):
         super().__init__()
         self.unit, self.zero = unit, zero
         self.name, self.number = QLabel(name), QLabel("0")
@@ -429,7 +429,23 @@ class Labeled(QWidget):
         grid.setVerticalSpacing(0)
         grid.addWidget(self.name, 0, 0)
         grid.addWidget(self.number, 0, 1, Qt.AlignmentFlag.AlignLeft)
-        grid.addWidget(self.slider, 1, 0, 1, 2)
+        if steps:
+            line = QHBoxLayout()
+            line.setSpacing(6)
+            self.less = button("", "minus", tip="להקטין (Ctrl ומינוס)", act=lambda: self.step(-1))
+            self.more = button("", "add", tip="להגדיל (Ctrl ופלוס)", act=lambda: self.step(1))
+            for b in (self.less, self.more):
+                b.setFixedSize(30, 28)
+                b.setIconSize(QSize(14, 14))
+                b.setStyleSheet("padding: 0;")
+                b.setAutoRepeat(True)
+                b.setAutoRepeatDelay(350)
+            line.addWidget(self.less)
+            line.addWidget(self.slider, 1)
+            line.addWidget(self.more)
+            grid.addLayout(line, 1, 0, 1, 2)
+        else:
+            grid.addWidget(self.slider, 1, 0, 1, 2)
         self.slider.valueChanged.connect(self._changed)
         self.slider.sliderReleased.connect(self.settled)
         self.timer = QTimer(self, singleShot=True, interval=400)  # arrow keys have no "released"
@@ -450,8 +466,14 @@ class Labeled(QWidget):
         self.slider.blockSignals(False)
         self._write(int(round(v)))
 
+    def step(self, way):
+        """Small steps when small, larger ones when large."""
+        v = self.slider.value()
+        self.slider.setValue(v + way * max(1, round(v * .15)))
+
     def mouseDoubleClickEvent(self, e):
-        self.slider.setValue(self.zero)
+        if e.position().y() < self.slider.geometry().top():
+            self.slider.setValue(self.zero)
 
 
 class Editor(QWidget):
@@ -551,6 +573,12 @@ class Editor(QWidget):
         for keys, act in ((QKeySequence.StandardKey.Undo, self.undo), ("Ctrl+Y", self.redo), ("Ctrl+Shift+Z", self.redo)):
             s = QShortcut(QKeySequence(keys), self, act)
             s.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        for keys, way in ((("Ctrl++", "Ctrl+=", "Ctrl+Shift++", "Ctrl+Shift+="), 1), (("Ctrl+-", "Ctrl+_", "Ctrl+Shift+-", "Ctrl+Shift+_"), -1)):   # with and without Shift, and the number pad
+            s = QShortcut(self)
+            s.setKeys([QKeySequence(k) for k in keys])
+            s.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            for pressed in (s.activated, s.activatedAmbiguously):      # one press can fit two of these
+                pressed.connect(lambda w=way: self.resize_brush(w))
 
     @staticmethod
     def _page():
@@ -640,7 +668,7 @@ class Editor(QWidget):
         self.fix_mode.button(0).setChecked(True)
         self.fix_mode.idClicked.connect(lambda _i: self.refresh_canvas())
         box.addLayout(pair)
-        self.fix_size = Labeled("גודל המברשת", 3, 150)
+        self.fix_size = Labeled("גודל המברשת", 1, 150, zero=20, steps=True)
         self.fix_size.set(20)
         self.fix_size.moved.connect(lambda _v: self.refresh_canvas())
         box.addWidget(self.fix_size)
@@ -660,7 +688,7 @@ class Editor(QWidget):
         note = QLabel("לוחצים על נקודת אבק או כתם קטן, והוא מתכסה במה שלידו. לחיצה על עיגול קיים מבטלת אותו.")
         note.setWordWrap(True)
         box.addWidget(note)
-        self.spot_size = Labeled("גודל", 2, 60)
+        self.spot_size = Labeled("גודל", 2, 60, zero=10, steps=True)
         self.spot_size.set(10)
         self.spot_size.moved.connect(lambda _v: self.refresh_canvas())
         box.addWidget(self.spot_size)
@@ -693,7 +721,7 @@ class Editor(QWidget):
         self.pen_mode.button(0).setChecked(True)
         self.pen_mode.idClicked.connect(lambda _i: self.refresh_canvas())
         box.addLayout(pair)
-        self.pen_size = Labeled("גודל המברשת", 3, 250)
+        self.pen_size = Labeled("גודל המברשת", 1, 250, zero=50, steps=True)
         self.pen_size.set(50)
         self.pen_size.moved.connect(lambda _v: self.refresh_canvas())
         self.pen_soft = Labeled("רכות הקצה", 0, 60)
@@ -1029,6 +1057,11 @@ class Editor(QWidget):
             self.painting.strokes.pop()
             self.refresh_canvas()
             self.refresh_buttons()
+
+    def resize_brush(self, way):
+        size = self.pen_size if self.painting else {2: self.fix_size, 3: self.spot_size}.get(self.tab)
+        if size:
+            size.step(way)
 
     def set_soft(self, v):
         if self.painting:

@@ -385,3 +385,39 @@ def test_copy_brush(window, tmp_path):
     out = np.asarray(Image.open(tmp_path / "out.png")).astype(int)
     x, y, _w, _h = shot.edits["drama"].geometry.rect
     assert np.abs(out[390 - round(y * 800), 960 - round(x * 1200)] - ed.full[390, 960]).max() <= 6       # the file is what the editor showed
+
+
+def test_brush_size_keys_and_buttons(window, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    path = tmp_path / "a.png"
+    Image.fromarray(np.full((400, 600, 3), 90, np.uint8)).save(path)
+    window.add([path])
+    shot, ed = window.shot(), window.editor
+    window.wait(lambda: len(shot.views) == 4 and not shot.busy)
+    window.open_editor()
+    window.activateWindow()
+    ed.setFocus()
+    ctrl, shift, pad = Qt.KeyboardModifier.ControlModifier, Qt.KeyboardModifier.ShiftModifier, Qt.KeyboardModifier.KeypadModifier
+    size = ed.pen_size.slider
+    QTest.keyClick(ed, Qt.Key.Key_Equal, ctrl)
+    assert size.value() == 50                         # nothing is being painted
+    ed.start_paint(None)
+    for key, held in ((Qt.Key.Key_Equal, ctrl), (Qt.Key.Key_Plus, ctrl | shift), (Qt.Key.Key_Plus, ctrl | pad)):
+        before = size.value()
+        QTest.keyClick(ed.canvas, key, held)
+        assert size.value() > before and ed.canvas.brush == size.value() / 1000, key
+    for key, held in ((Qt.Key.Key_Minus, ctrl), (Qt.Key.Key_Minus, ctrl | pad)):
+        before = size.value()
+        QTest.keyClick(ed.canvas, key, held)
+        assert size.value() < before
+    for _ in range(40):
+        ed.pen_size.less.click()
+    assert size.value() == 1
+    ed.pen_size.more.click()
+    assert size.value() == 2
+    ed.finish_paint(False)
+    ed.open_tab(2)
+    before = ed.fix_size.slider.value()
+    QTest.keyClick(ed, Qt.Key.Key_Minus, ctrl)
+    assert ed.fix_size.slider.value() < before and size.value() == 2
