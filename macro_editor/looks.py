@@ -1,12 +1,15 @@
 """The four looks. Every size below is for a photo REF pixels wide and scales with the photo."""
 from __future__ import annotations
 
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
-from .tools import blur, edge_smooth, smooth
+from .tools import around, blur, edge_smooth, free_memory, smooth
 
 REF = 1800
 
@@ -98,7 +101,7 @@ def insect(f, focus, p: Look, s: Stats, k):
     return _rgb(light, a * vivid, b * vivid)
 
 
-def backdrop(bg, p: Look, s: Stats, k, top, height, width):
+def backdrop(bg, p: Look, s: Stats, k, top, height, width, left=0):
     light, a, b = _lab(bg)
     calm = edge_smooth(light, max(4 * k, 1), .0036)
     calm = calm + (blur(calm, 9 * k) - calm) * p.soften
@@ -110,7 +113,7 @@ def backdrop(bg, p: Look, s: Stats, k, top, height, width):
     light = np.where(light > limit, limit + (light - limit) * .45, light)  # calm bright patches
     c = p.back_color * (1 - .35 * smooth(28, 60, np.hypot(a, b)) * (p.back_color < 1.1))
     x, y, w, h = s.box
-    gx = (np.arange(light.shape[1], dtype=np.float32) / width - x - w / 2) / max(w / 2, .22)
+    gx = ((np.arange(light.shape[1], dtype=np.float32) + left) / width - x - w / 2) / max(w / 2, .22)
     gy = ((np.arange(light.shape[0], dtype=np.float32) + top) / height - y - h / 2) / max(h / 2, .22)
     light = light * (1 - p.vignette * smooth(.9, 2.6, np.hypot(gx[None], gy[:, None])))
     light = np.maximum(light, .022 + light * .75)  # never pure black
@@ -136,25 +139,36 @@ def render(alpha, f, b, focus, p: Look, s: Stats, dtype=np.uint8, rows=None, pro
     height, width = alpha.shape
     k = width / REF
     y0, y1 = rows or (0, height)
-    pad, step = int(80 * k) + 8, max(256, int(4_000_000 / width))
+    pad, step = int(56 * k) + 8, max(256, int(4_000_000 / width))
     top_value = np.iinfo(dtype).max
     out = np.empty((y1 - y0, width, 3), dtype)
-    for y in range(y0, y1, step):
+    lock, done = threading.Lock(), [0]
+
+    def strip(y):
         end = min(y + step, y1)
         a, z = max(y - pad, 0), min(end + pad, height)
         m = alpha[a:z, :, None]
         back = backdrop(b[a:z], p, s, k, a, height, width)
-        front = insect(f[a:z], focus[a:z], p, s, k) if m.any() else None
+        front, cut = None, around(m[..., 0], pad)
+        if cut:
+            front = np.zeros_like(back)
+            front[cut] = insect(f[a:z][cut], focus[a:z][cut], p, s, k)
         if tune:
-            def photo(base):
-                x = f[a:z] * m + b[a:z] * (1 - m)
-                return insect(x, wide[a:z], p, s, k) if base == "insect" else backdrop(x, p, s, k, a, height, width)
+            def photo(base, c):
+                x = f[a:z][c] * m[c] + b[a:z][c] * (1 - m[c])
+                return insect(x, wide[a:z][c], p, s, k) if base == "insect" else backdrop(x, p, s, k, a + c[0].start, height, width, c[1].start)
             res = tune.blend(front, back, m, a, photo)
         else:
             res = back if front is None else back * (1 - m) + front * m
         out[y - y0:end - y0] = (np.clip(res[y - a:end - a], 0, 1) * top_value + .5).astype(dtype)
         if progress:
-            progress((end - y0) / (y1 - y0))
+            with lock:
+                done[0] += end - y
+                progress(done[0] / (y1 - y0))
+
+    room = free_memory() / ((step + 2 * pad) * width * 4 * 30)      # a strip needs about thirty layers at once
+    with ThreadPoolExecutor(int(np.clip(min(os.cpu_count() or 1, room), 1, 6))) as pool:
+        list(pool.map(strip, range(y0, y1, step)))
     return out
 
 

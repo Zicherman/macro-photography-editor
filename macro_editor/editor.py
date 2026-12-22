@@ -589,14 +589,24 @@ class Editor(QWidget):
         box.setSpacing(8)
         return page, box
 
+    @staticmethod
+    def _pair(*buttons):
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        for b in buttons:
+            b.setStyleSheet("padding: 9px 3px; font-size: 14px;")
+            b.setIconSize(QSize(17, 17))
+            row.addWidget(b, 1)
+        return row
+
     def _color(self):
         page, box = self._page()
         self.rows, self.row_of = QVBoxLayout(), {}
         self.rows.setSpacing(4)
         box.addLayout(self.rows)
-        box.addWidget(button("סימון אזור חדש ביד", "add", act=lambda: self.start_paint(None)))
-        copier = button("מברשת העתקה", "dropper", tip="דוגמים מקום אחד בתמונה, ומציירים את העריכה שלו במקום אחר", act=self.start_copy)
-        box.addWidget(copier)
+        self.new_button = button("אזור חדש", "add", tip="מציירים אזור, ואז עורכים אותו בסרגלים", act=lambda: self.start_paint(None))
+        self.copier = button("אזור בהעתקה", "copy", tip="לוחצים על מקום בתמונה, ואז מציירים אזור חדש שייראה כמוהו", act=self.start_copy)
+        box.addLayout(self._pair(self.new_button, self.copier))
         self.eye_row = QWidget()
         eye = QVBoxLayout(self.eye_row)
         eye.setContentsMargins(0, 0, 0, 0)
@@ -609,15 +619,16 @@ class Editor(QWidget):
         for x in (self.eye_pick, self.eye_size, self.eye_drop):
             eye.addWidget(x)
         box.addWidget(self.eye_row)
-        self.repaint_button = button("המשך ציור האזור", "brush", act=lambda: self.start_paint(self.selected))
-        box.addWidget(self.repaint_button)
-        self.copy_button = button("העתקה ממקום בתמונה", "dropper", check=True, act=lambda: self.set_sampling(self.copy_button.isChecked()))
+        self.area_title = QLabel()
+        box.addWidget(self.area_title)
+        self.repaint_button = button("תיקון הציור", "brush", tip="להוסיף לאזור הזה או למחוק ממנו", act=lambda: self.start_paint(self.selected))
+        self.copy_button = button("העתקת מראה", "dropper", tip="לוחצים על מקום בתמונה, והאזור הזה יקבל את העריכה שלו", check=True, act=lambda: self.set_sampling(self.copy_button.isChecked()))
         self.copy_note = QLabel()
         self.copy_note.setObjectName("quiet")
         self.copy_note.setWordWrap(True)
-        box.addWidget(self.copy_button)
+        box.addLayout(self._pair(self.repaint_button, self.copy_button))
         box.addWidget(self.copy_note)
-        self.match_button = button("בהירות כמו במקור ההעתקה", "level", tip="מכוון את סרגל הבהירות עד שהאזור בהיר כמו המקום שדגמתם", act=self.match_light)
+        self.match_button = button("התאמת בהירות למקום שהועתק", "level", tip="מכוון את סרגל הבהירות עד שהאזור בהיר כמו המקום שדגמתם", act=self.match_light)
         box.addWidget(self.match_button)
         self.sliders = {}
         for key, name, low in SLIDERS:
@@ -708,7 +719,7 @@ class Editor(QWidget):
 
     def _paint(self):
         page, box = self._page()
-        self.paint_title = QLabel("סימון אזור חדש")
+        self.paint_title = QLabel("אזור חדש")
         self.paint_title.setObjectName("look")
         box.addWidget(self.paint_title)
         note = QLabel("האדום הוא מה שייערך.\nגלגלת מגדילה, גרירה ימנית מזיזה.")
@@ -731,7 +742,7 @@ class Editor(QWidget):
         self.pen_soft.moved.connect(self.set_soft)
         box.addWidget(self.pen_size)
         box.addWidget(self.pen_soft)
-        self.pen_sample = button("העתקה ממקום בתמונה", "dropper", tip="אפשר גם Alt ולחיצה", check=True, act=lambda: self.set_sampling(self.pen_sample.isChecked()))
+        self.pen_sample = button("העתקת מראה ממקום אחר", "dropper", tip="לוחצים על מקום בתמונה. אפשר גם Alt ולחיצה", check=True, act=lambda: self.set_sampling(self.pen_sample.isChecked()))
         self.pen_note = QLabel()
         self.pen_note.setObjectName("quiet")
         self.pen_note.setWordWrap(True)
@@ -739,7 +750,7 @@ class Editor(QWidget):
         for x in (self.pen_sample, self.pen_note, self.pen_snap):
             box.addWidget(x)
         self.pen_undo = button("ביטול הקו האחרון", "undo", act=self.undo_stroke)
-        self.pen_done = button("סיום הסימון", "check", main=True, act=lambda: self.finish_paint(True))
+        self.pen_done = button("סיום הציור", "check", main=True, act=lambda: self.finish_paint(True))
         for b in (self.pen_undo, self.pen_done, button("יציאה בלי לשמור", "back", act=lambda: self.finish_paint(False))):
             box.addWidget(b)
         box.addStretch()
@@ -1004,7 +1015,7 @@ class Editor(QWidget):
         self.outline(area)
         area.on, self.sampling = True, False
         if self.painting:
-            self.status.setText("הועתק. מציירים על החלק שצריך לקבל את אותה עריכה, ואז מסיימים." if not area.strokes else "הועתק. לחיצה על סיום הסימון מחילה את העריכה.")
+            self.status.setText("הועתק. מציירים על החלק שצריך לקבל את אותה עריכה, ואז מסיימים." if not area.strokes else "הועתק. לחיצה על סיום הציור מחילה את העריכה.")
         else:
             self.status.setText("הועתק.")
             self.commit()
@@ -1063,7 +1074,7 @@ class Editor(QWidget):
             self.painting.values["light"] = 25
         else:
             self.painting = copy.deepcopy(self.edit.area(name))
-        self.paint_title.setText("סימון אזור חדש" if name is None else self.painting.name)
+        self.paint_title.setText("אזור חדש" if name is None else self.painting.name)
         self.pen_soft.set(self.painting.soft * 1000)
         self.pen_snap.setChecked(self.painting.snap)
         self.pen_mode.button(0).setChecked(True)
@@ -1191,6 +1202,8 @@ class Editor(QWidget):
         self.eye_size.setEnabled(bool(self.edit.eyes))
         self.eye_drop.setEnabled(bool(self.edit.eyes))
         self.repaint_button.setVisible(area.manual)
+        self.area_title.setVisible(area.manual)
+        self.area_title.setText(f"{area.name}, האזור שנבחר:")
         self.copy_button.setVisible(area.manual)
         self.copy_note.setVisible(bool(area.manual and area.base))
         self.copy_note.setText(self.describe(area))

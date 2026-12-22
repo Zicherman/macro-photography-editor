@@ -1,4 +1,8 @@
 """Small image helpers shared by the engine."""
+import ctypes
+import os
+import sys
+
 import cv2
 import numpy as np
 
@@ -18,6 +22,25 @@ def blur(x, sigma):
         return cv2.GaussianBlur(x, (0, 0), sigma)
     small = cv2.resize(x, (w // k, h // k), interpolation=cv2.INTER_AREA)
     return cv2.resize(cv2.GaussianBlur(small, (0, 0), sigma / k), (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def around(mask, pad):
+    """Slices of the smallest box that holds everything above zero, with a margin; None when there is nothing."""
+    rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+    if len(rows) == 0:
+        return None
+    return np.s_[max(int(rows[0]) - pad, 0):int(rows[-1]) + pad + 1, max(int(cols[0]) - pad, 0):int(cols[-1]) + pad + 1]
+
+
+def free_memory():
+    """Bytes the computer can give right now."""
+    if sys.platform == "win32":
+        class Status(ctypes.Structure):
+            _fields_ = [("size", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(n, ctypes.c_ulonglong) for n in "abcdefg"]
+        s = Status(size=ctypes.sizeof(Status))
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s))
+        return s.b
+    return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 
 
 def edge_smooth(x, radius, eps):

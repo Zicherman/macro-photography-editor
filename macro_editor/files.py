@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 
 import cv2
@@ -32,6 +33,22 @@ def collect(paths):
         if key not in best or (p.suffix.lower() in RAW_TYPES and best[key].suffix.lower() not in RAW_TYPES):
             best[key] = p
     return list(best.values())
+
+
+def original_of(path, names, more=()):
+    """For a file this program saved ("photo - look.jpg"): (True, its original or None). Otherwise (False, None).
+
+    names: the looks. more: other places to search, besides the file's own folder."""
+    path = Path(path)
+    m = re.match(rf"(.+) - (?:{'|'.join(map(re.escape, names))})(?: \d+)?$", path.stem)
+    if not m:
+        return False, None
+    try:
+        near = sorted(path.parent.iterdir())
+    except OSError:
+        near = []
+    same = [p for p in [*near, *map(Path, more)] if p.stem == m[1] and is_supported(p) and p.is_file()]
+    return True, min(same, key=lambda p: p.suffix.lower() not in RAW_TYPES, default=None)
 
 
 def load(path):

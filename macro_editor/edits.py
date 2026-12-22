@@ -8,7 +8,7 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-from .tools import blur, fit, smooth
+from .tools import around, blur, fit, smooth
 
 KEYS = ("light", "contrast", "color", "warmth", "sharp", "blur")
 REF = 1800
@@ -192,29 +192,32 @@ class Tuner:
         photo(base): the photo itself, all of it with the look of that layer. Without it, copied areas only get their values."""
         self.copying = photo is not None
         res = self(back, "background", top) * (1 - m)
-        if front is not None:
-            res = res + self(front, "insect", top) * m
+        pad = int(56 * self.k) + 8
+        c = around(m[..., 0], pad) if front is not None else None
+        if c:
+            res[c] += self(front[c], "insect", top + c[0].start, c[1]) * m[c]
         for area in self.live:
             if not (area.base and photo):
                 continue
             k = self._mask(area, top, m.shape[0])[..., None]
-            if not k.any():
+            c = around(k[..., 0], pad)
+            if not c:
                 continue
-            own, calm = photo(area.base), None
+            own, k, m_, back_ = photo(area.base, c), k[c], m[c], back[c]
             if area.base == "background":
-                own = back * (1 - m) + own * m
+                own = back_ * (1 - m_) + own * m_
             elif front is not None:
-                own = front * m + own * (1 - m)
+                own = front[c] * m_ + own * (1 - m_)
             if area.base == "insect":      # a shadow beside a leg must not turn blacker than the background round it
-                calm = back * (1 - m) + photo("background") * m if m.any() else back
+                calm = back_ * (1 - m_) + photo("background", c) * m_ if m_.any() else back_
                 dark = 1 - smooth(.02, .06, (own - calm) @ LUMA)                  # the bright leg itself does not count
                 dark = (dark * (1 - smooth(.14, .3, calm @ LUMA)))[..., None]
                 lift = blur((calm - own) * dark, 8 * self.k) / (blur(dark[..., 0], 8 * self.k)[..., None] + .02)
                 own = np.maximum(own + lift * dark * smooth(0, .02, lift @ LUMA)[..., None], 0)   # brightness only; the detail stays
-            res = res + (self(own, area, top) - res) * k
+            res[c] += (self(own, area, top + c[0].start, c[1]) - res[c]) * k
         return res
 
-    def __call__(self, rgb, layer, top=0):
+    def __call__(self, rgb, layer, top=0, cols=slice(None)):
         """layer: 'insect', 'background', or a copied Area. rgb is a strip that starts at row `top`."""
         if isinstance(layer, Area):
             areas = [a for a in self.live if a is layer or a.id == "all" or a.manual and not a.base]
@@ -225,6 +228,7 @@ class Tuner:
             return rgb
         rows = rgb.shape[0]
         masks = {a.id: None if a is layer else self._mask(a, top, rows) for a in areas}
+        masks = {n: None if m is None else m[:, cols] for n, m in masks.items()}
 
         def total(key):
             t = 0.
@@ -263,7 +267,7 @@ class Tuner:
 
 
 def _photo(extra, a=0, z=None):
-    return extra and (lambda base: extra[base == "background"][a:z].astype(np.float32) / 255)
+    return extra and (lambda base, c: extra[base == "background"][a:z][c].astype(np.float32) / 255)
 
 
 def compose(insect, background, alpha, edit=None, spots=(), extra=None):

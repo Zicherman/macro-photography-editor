@@ -421,3 +421,32 @@ def test_brush_size_keys_and_buttons(window, tmp_path):
     before = ed.fix_size.slider.value()
     QTest.keyClick(ed, Qt.Key.Key_Minus, ctrl)
     assert ed.fix_size.slider.value() < before and size.value() == 2
+
+
+def test_an_edited_file_leads_back_to_its_original(window, tmp_path, monkeypatch):
+    other = tmp_path / "saved"
+    other.mkdir()
+    rgb = Image.fromarray(np.full((300, 450, 3), 90, np.uint8))
+    for p in (tmp_path / "bug 2.jpg", tmp_path / "bug 2 - צבע עשיר.jpg", tmp_path / "bug 2 - טבעי 3.jpg", tmp_path / "a - b.jpg", other / "lost - דרמטי.jpg"):
+        rgb.save(p)
+    names = [x.name for x in gui.LOOKS.values()]
+    assert files.original_of(tmp_path / "bug 2 - טבעי 3.jpg", names) == (True, tmp_path / "bug 2.jpg")
+    assert files.original_of(tmp_path / "a - b.jpg", names) == (False, None)
+    assert files.original_of(other / "lost - דרמטי.jpg", names) == (True, None)
+    asked = []
+    monkeypatch.setattr(window, "ask_edited", lambda n, have: asked.append((n, have)) or answer)
+    answer = "original"
+    window.add([tmp_path / "bug 2 - צבע עשיר.jpg"])
+    assert [s.path.name for s in window.shots] == ["bug 2.jpg"] and asked == [(1, True)]
+    window.add([tmp_path / "bug 2 - צבע עשיר.jpg"])
+    assert len(window.shots) == 1
+    answer = ""
+    window.add([other / "lost - דרמטי.jpg"])
+    assert len(window.shots) == 1 and asked[-1] == (1, False)
+    answer = "anyway"
+    window.add([other / "lost - דרמטי.jpg"])
+    assert len(window.shots) == 2
+    before = len(asked)
+    assert window.swap_edited([other / "lost - דרמטי.jpg"], False) and len(asked) == before      # not asked twice
+    window.add([tmp_path])                             # a folder: the originals only
+    assert [s.path.name for s in window.shots] == ["bug 2.jpg", "lost - דרמטי.jpg", "a - b.jpg"] and len(asked) == before

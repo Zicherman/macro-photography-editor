@@ -30,7 +30,7 @@ Macro photos often come out flat: the insect blends into the background, fine de
 4. **Focus map.** Local detail is measured across the insect, so texture and sharpening are added only where the photo is in focus.
 5. **Eye detection.** A radial-symmetry search finds round shapes, weighted by focus and by distance from the base of the antennae. An ellipse is then fitted to the eye's outline. It is a guess: one click corrects it, and the ellipse can be adjusted by hand.
 6. **Mask correction.** GrabCut extends a brush stroke to the whole body part it touches. Brush strokes on a painted area are drawn in to the part they cover, by matting outward from the middle of the stroke.
-7. **Rendering.** Insect and background are edited as separate layers in CIELAB. Full-size files are processed in strips to limit memory use.
+7. **Rendering.** Insect and background are edited as separate layers in CIELAB. Full-size files are processed in strips, several at a time, as many as the free memory allows.
 
 The editing rules (gentle color, detail only where in focus, calm backgrounds, room in front of the insect) are based on published guides by macro photographers.
 

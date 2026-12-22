@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QFrame, 
                                QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QScrollArea,
                                QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
-from . import edits, files, store, subject
+from . import __version__, edits, files, store, subject
 from .editor import Editor
 from .engine import Engine, open_log
 from .looks import LOOKS, crop_box
@@ -124,7 +124,7 @@ class Shot:
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("עורך מאקרו")
+        self.setWindowTitle(f"עורך מאקרו \u200e{__version__}")
         self.setWindowIcon(QIcon(str(ASSETS / "icon.ico")))
         self.setAcceptDrops(True)
         room = self.screen().availableGeometry()
@@ -354,12 +354,51 @@ class Window(QMainWindow):
             self.settings.setValue("open", name)
             self.add([name])
 
+    def swap_edited(self, photos, from_folder):
+        """Editing a file that was already edited loses quality: offer the original in its place."""
+        names, known = [look.name for look in LOOKS.values()], self.settings.value("last", []) or []
+        known = [known] if isinstance(known, str) else known
+        fine = self.settings.value("edited", []) or []
+        fine = [fine] if isinstance(fine, str) else list(fine)
+        which = {p: files.original_of(p, names, known) for p in photos if str(p) not in fine}
+        edited = {p: source for p, (yes, source) in which.items() if yes}
+        if from_folder:      # a folder holds both: only the originals are wanted
+            return [p for p in photos if not (p in edited and edited[p] in photos)]
+        if not edited:
+            return photos
+        answer = self.ask_edited(len(edited), all(edited.values()))
+        if answer == "anyway":
+            self.settings.setValue("edited", (fine + [str(p) for p in edited])[-100:])
+            return photos
+        if answer == "original":
+            return list(dict.fromkeys(edited.get(p) or p for p in photos))
+        return [p for p in photos if p not in edited]
+
+    def ask_edited(self, count, have_originals):
+        box = QMessageBox(self)
+        box.setWindowTitle("עורך מאקרו")
+        box.setText("התמונה הזאת כבר נערכה כאן ונשמרה." if count == 1 else f"{count} מהתמונות כבר נערכו כאן ונשמרו.")
+        box.setInformativeText("עריכה שנייה על אותו קובץ פוגעת באיכות: חלקים שטושטשו כבר לא חוזרים. עדיף להמשיך מהמקור, והעריכות שלו שמורות."
+                               + ("" if have_originals else "\nלא מצאתי את המקור ליד הקובץ. אפשר לבטל ולבחור אותו ביד."))
+        first = box.addButton("לפתוח את המקור", QMessageBox.ButtonRole.AcceptRole) if have_originals else None
+        anyway = box.addButton("לפתוח בכל זאת", QMessageBox.ButtonRole.DestructiveRole)
+        stop = box.addButton("ביטול", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(first or stop)
+        box.exec()
+        chosen = box.clickedButton()
+        return "original" if first and chosen is first else "anyway" if chosen is anyway else ""
+
     def add(self, paths):
         have = {s.path for s in self.shots}
-        new = [p for p in files.collect(paths) if p not in have]
+        found = files.collect(paths)
+        wanted = self.swap_edited(found, any(Path(p).is_dir() for p in paths))
+        new = [p for p in wanted if p not in have]
         if not new:
-            if not any(p in have for p in files.collect(paths)):
+            if not found:
                 QMessageBox.information(self, "עורך מאקרו", "לא נמצאו כאן תמונות שאפשר לפתוח.")
+            elif wanted:       # it is here already: show it
+                self.pages.setCurrentIndex(1)
+                self.list.setCurrentRow(next(i for i, s in enumerate(self.shots) if s.path == wanted[0]))
             return
         first = len(self.shots)
         for p in new:
