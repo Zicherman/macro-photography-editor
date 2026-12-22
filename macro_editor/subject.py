@@ -23,7 +23,7 @@ def model_path() -> Path:
     return base / "MacroEditor" / "isnet-general-use.onnx"
 
 
-def _load_model():
+def _load_model(progress=None):
     global _session
     if _session is None:
         import onnxruntime as ort
@@ -32,7 +32,11 @@ def _load_model():
         if not path.exists() or path.stat().st_size != MODEL_BYTES:
             path.parent.mkdir(parents=True, exist_ok=True)
             part = path.with_suffix(".part")
-            urllib.request.urlretrieve(MODEL_URL, part)
+            hook = (lambda n, size, total: progress(min(n * size / MODEL_BYTES, 1))) if progress else None
+            try:
+                urllib.request.urlretrieve(MODEL_URL, part, hook)
+            except OSError as e:
+                raise OSError("הורדת מודל הזיהוי נכשלה. צריך חיבור לאינטרנט בפעם הראשונה.") from e
             if part.stat().st_size != MODEL_BYTES:
                 raise OSError("הורדת מודל הזיהוי לא הושלמה. כדאי לנסות שוב.")
             part.replace(path)
@@ -42,9 +46,9 @@ def _load_model():
     return _session
 
 
-def detect(rgb):
+def detect(rgb, progress=None):
     """Rough 0..1 mask of the insect, same size as rgb."""
-    net = _load_model()
+    net = _load_model(progress)
     x = (cv2.resize(rgb, (1024, 1024), interpolation=cv2.INTER_AREA) - .5).transpose(2, 0, 1)[None].astype(np.float32)
     p = net.run(None, {net.get_inputs()[0].name: x})[0][0, 0]
     p = (p - p.min()) / max(float(p.max() - p.min()), 1e-6)

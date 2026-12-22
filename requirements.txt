@@ -4,3 +4,4 @@ Pillow
 rawpy>=0.21
 onnxruntime
 pymatting
+PySide6-Essentials

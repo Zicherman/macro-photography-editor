@@ -10,7 +10,7 @@ from macro_editor.session import Session
 @pytest.fixture(autouse=True)
 def fake_detector(monkeypatch):
     """A known oval 'insect', so the tests need no model."""
-    def detect(rgb):
+    def detect(rgb, progress=None):
         m = np.zeros(rgb.shape[:2], np.float32)
         h, w = m.shape
         cv2.ellipse(m, (int(w * .45), int(h * .5)), (int(w * .15), int(h * .25)), 0, 0, 360, 1, -1)
@@ -119,7 +119,7 @@ def test_painted_corrections_win(jpg):
 
 
 def test_no_insect_found(jpg, monkeypatch):
-    monkeypatch.setattr(subject, "detect", lambda rgb: np.zeros(rgb.shape[:2], np.float32))
+    monkeypatch.setattr(subject, "detect", lambda rgb, progress=None: np.zeros(rgb.shape[:2], np.float32))
     s = Session(jpg)
     assert not s.found_insect
     assert s.preview("closeup").size

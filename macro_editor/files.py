@@ -19,19 +19,59 @@ def is_supported(path) -> bool:
     return Path(path).suffix.lower() in RAW_TYPES | IMAGE_TYPES
 
 
+def collect(paths):
+    """Photos among the given files and folders. A RAW and a JPEG of the same shot count once, as RAW."""
+    found = []
+    for p in map(Path, paths):
+        found += sorted(x for x in p.iterdir() if x.is_file()) if p.is_dir() else [p]
+    best = {}
+    for p in found:
+        if not is_supported(p) or not p.is_file():
+            continue
+        key = (p.parent, p.stem.lower()) if p.suffix.lower() in RAW_TYPES | {".jpg", ".jpeg"} else p
+        if key not in best or (p.suffix.lower() in RAW_TYPES and best[key].suffix.lower() not in RAW_TYPES):
+            best[key] = p
+    return list(best.values())
+
+
 def load(path):
     """Return (image, exif). image is float32 sRGB, 0..1, upright; exif is bytes or None."""
     path = Path(path)
-    kind = path.suffix.lower()
-    if kind in RAW_TYPES:
-        return _load_raw(path)
-    if kind in IMAGE_TYPES:
-        return _load_image(path)
-    raise ValueError(f"סוג קובץ לא נתמך: {path.name}")
+    if not is_supported(path):
+        raise ValueError("סוג הקובץ לא נתמך.")
+    if not path.exists():
+        raise FileNotFoundError("הקובץ לא נמצא. אולי הוא הועבר או שהכרטיס נותק.")
+    try:
+        return _load_raw(path) if path.suffix.lower() in RAW_TYPES else _load_image(path)
+    except MemoryError:
+        raise
+    except Exception as e:
+        raise ValueError("הקובץ פגום, או בפורמט שהתוכנה לא מכירה.") from e
+
+
+def thumbnail(path, size=(240, 160)):
+    """A quick small picture for the list, or None."""
+    try:
+        if Path(path).suffix.lower() in RAW_TYPES:
+            import rawpy
+
+            with open(path, "rb") as f, rawpy.imread(f) as raw:
+                t = raw.extract_thumb()
+                source = io.BytesIO(t.data) if t.format == rawpy.ThumbFormat.JPEG else None
+        else:
+            source = path
+        if source is None:
+            return None
+        with Image.open(source) as im:
+            im.draft("RGB", (size[0] * 2, size[1] * 2))
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            return np.asarray(ImageOps.fit(im, size))
+    except Exception:
+        return None
 
 
 def _load_image(path):
-    deep = cv2.imread(str(path), cv2.IMREAD_UNCHANGED) if path.suffix.lower() in {".tif", ".tiff", ".png"} else None
+    deep = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED) if path.suffix.lower() in {".tif", ".tiff", ".png"} else None
     with Image.open(path) as im:
         exif = _exif_bytes(im)
         if deep is not None and deep.dtype == np.uint16:
@@ -51,7 +91,7 @@ def _load_image(path):
 def _load_raw(path):
     import rawpy
 
-    with rawpy.imread(str(path)) as raw:
+    with open(path, "rb") as f, rawpy.imread(f) as raw:  # an open file works with Hebrew folder names on Windows
         preview, exif = _embedded_preview(raw)
         rgb = raw.postprocess(use_camera_wb=True, output_bps=16, no_auto_bright=True,
                               highlight_mode=rawpy.HighlightMode.Blend).astype(np.float32) / 65535
