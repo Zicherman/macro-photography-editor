@@ -450,3 +450,36 @@ def test_an_edited_file_leads_back_to_its_original(window, tmp_path, monkeypatch
     assert window.swap_edited([other / "lost - דרמטי.jpg"], False) and len(asked) == before      # not asked twice
     window.add([tmp_path])                             # a folder: the originals only
     assert [s.path.name for s in window.shots] == ["bug 2.jpg", "lost - דרמטי.jpg", "a - b.jpg"] and len(asked) == before
+
+
+def test_original_and_edited_side_by_side(window, tmp_path):
+    from PySide6.QtCore import QPointF
+    path = tmp_path / "a.png"
+    Image.fromarray(np.random.default_rng(0).integers(40, 200, (600, 900, 3), np.uint8)).save(path)
+    window.add([path])
+    shot, ed = window.shot(), window.editor
+    window.wait(lambda: len(shot.views) == 4 and not shot.busy)
+    window.choose_look("rich")
+    window.open_editor()
+    window.wait(lambda: ed.fine_extra is not None and not ed.running and not ed.calm.isActive())
+    assert not ed.before.isVisible()
+    ed.side_button.click()
+    window.wait(lambda: ed.before.size() == ed.canvas.size() and ed.canvas.width() > 100)
+    assert ed.before.isVisible() and ed.before.pic.shape == ed.canvas.pic.shape and not np.array_equal(ed.before.pic, ed.canvas.pic)
+    assert np.array_equal(ed.before.pic, edits.place(ed.sharp_original, ed.edit.geometry))
+    ed.canvas.zoom, ed.canvas.shift = 3., QPointF(20, -10)
+    ed.canvas.looked.emit()
+    assert ed.before.zoom == 3 and ed.before.shift == QPointF(20, -10)
+    ed.before.fit()                                       # and the other way round
+    assert ed.canvas.zoom == 1
+    ed.set_value("light", 30)
+    ed.open_tab(1)
+    assert not ed.before.isVisible() and not ed.side_button.isEnabled()
+    ed.reshape(edits.turn_right)
+    ed.open_tab(0)
+    assert ed.before.isVisible() and ed.before.pic.shape[0] > ed.before.pic.shape[1]
+    ed.start_paint(None)
+    assert ed.before.isVisible() and ed.before.pic.shape == ed.sharp_original.shape
+    ed.finish_paint(False)
+    ed.side_button.click()
+    assert not ed.before.isVisible() and not ed.canvas.label

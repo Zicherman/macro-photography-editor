@@ -25,6 +25,7 @@ class Canvas(QWidget):
     stroke_done = Signal(object)
     picked = Signal(float, float)
     sampled = Signal(float, float)
+    looked = Signal()            # zoom or position changed
     eye_moved = Signal()
     eye_settled = Signal()
     cropped = Signal(object)
@@ -33,6 +34,7 @@ class Canvas(QWidget):
         super().__init__()
         self.pic, self.mode = None, "view"     # pic: rgb pixels
         self.drawn, self.drawn_size = None, None
+        self.label = ""
         self.zoom, self.shift = 1., QPointF(0, 0)
         self.brush, self.erase, self.ink = .03, False, QColor(255, 60, 60, 130)
         self.points, self.under, self.sampling = [], None, False
@@ -65,6 +67,13 @@ class Canvas(QWidget):
     def fit(self):
         self.zoom, self.shift = 1., QPointF(0, 0)
         self.update()
+        self.looked.emit()
+
+    def follow(self, other):
+        """Look at the same place as the other canvas, which is just as large."""
+        if (self.zoom, self.shift) != (other.zoom, other.shift):
+            self.zoom, self.shift = other.zoom, QPointF(other.shift)
+            self.update()
 
     def set_mode(self, mode):
         if mode != self.mode:
@@ -110,6 +119,16 @@ class Canvas(QWidget):
             self._pen(p, a)
         if self.mode == "crop":
             self._frame(p, a)
+        if self.label:
+            font = p.font()
+            font.setPixelSize(15)
+            p.setFont(font)
+            box = QRectF(self.width() - 70, 10, 60, 28)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 170))
+            p.drawRoundedRect(box, 6, 6)
+            p.setPen(QColor("#ffffff"))
+            p.drawText(box, Qt.AlignmentFlag.AlignCenter, self.label)
 
     def rect_(self):
         return QRectF(0, 0, self.width(), self.height())
@@ -237,6 +256,7 @@ class Canvas(QWidget):
         else:
             self.shift += e.position() - self.at(*before)
         self.update()
+        self.looked.emit()
 
     def mousePressEvent(self, e):
         if self.pic is None:
@@ -282,6 +302,7 @@ class Canvas(QWidget):
             self.pan = e.position()
             if self.zoom == 1:
                 self.shift = QPointF(0, 0)
+            self.looked.emit()
         elif self.mode == "paint" and self.points and e.buttons() & Qt.MouseButton.LeftButton:
             q = self.share(e.position())
             if np.hypot(q[0] - self.points[-1][0], q[1] - self.points[-1][1]) > .002:
@@ -554,9 +575,14 @@ class Editor(QWidget):
         self.hold.pressed.connect(lambda: self.compare(True))
         self.hold.released.connect(lambda: self.compare(False))
         bar.addWidget(self.title, 1)
-        for b in (self.undo_button, self.redo_button, self.fit_button, self.hold):
+        self.side_button = button("השוואה", "columns", tip="המקור והתמונה הערוכה זה לצד זה", check=True, act=self.refresh_canvas)
+        for b in (self.undo_button, self.redo_button, self.fit_button, self.side_button, self.hold):
             bar.addWidget(b)
-        self.canvas = Canvas()
+        self.canvas, self.before, self.before_key = Canvas(), Canvas(), None
+        self.before.setAccessibleName("התמונה המקורית")
+        self.before.hide()
+        self.canvas.looked.connect(lambda: self.before.follow(self.canvas))
+        self.before.looked.connect(lambda: self.canvas.follow(self.before))
         self.fit_button.clicked.connect(self.canvas.fit)
         self.canvas.stroke_done.connect(self.add_stroke)
         self.canvas.picked.connect(self.pick)
@@ -567,7 +593,11 @@ class Editor(QWidget):
         self.status = QLabel()
         self.status.setObjectName("quiet")
         box.addLayout(bar)
-        box.addWidget(self.canvas, 1)
+        views = QHBoxLayout()
+        views.setSpacing(8)
+        views.addWidget(self.before, 1)
+        views.addWidget(self.canvas, 1)
+        box.addLayout(views, 1)
         box.addWidget(self.status)
         row.addWidget(side)
         row.addWidget(main, 1)
@@ -1295,7 +1325,22 @@ class Editor(QWidget):
             c.set_mode("view")
             c.show_picture(edits.place(source, g))
         self.fit_button.setEnabled(c.mode != "crop")
+        self.side_button.setEnabled(c.mode != "crop")
+        self._refresh_before()
         c.update()
+
+    def _refresh_before(self):
+        """The original beside the edited photo, with the same crop and angle."""
+        c, g = self.canvas, self.edit.geometry
+        on = self.side_button.isChecked() and c.mode != "crop"
+        photo = self.shot.original if self.sharp_original is None else self.sharp_original
+        key = on and (id(photo), c.mode == "view", repr(g))
+        if key and key != self.before_key:
+            self.before.show_picture(edits.place(photo, g) if c.mode == "view" else photo)
+        self.before_key = key
+        self.before.setVisible(on)
+        self.before.label, c.label = ("לפני", "אחרי") if on else ("", "")
+        self.before.follow(c)
 
     @staticmethod
     def _tint(mask):

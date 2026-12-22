@@ -15,6 +15,7 @@ Macro photos often come out flat: the insect blends into the background, fine de
 - Masks the insect automatically, and lets you correct the mask with a rough brush stroke
 - Edits each area separately: whole photo, insect, eye, background, and any number of hand-painted masks
 - Copies the edit from one place to another with a brush: sample the body, paint a missed leg, and it gets the same look
+- Shows the original and the edited photo side by side, with linked zoom
 - Removes dust spots with one click
 - Remembers every photo's edits between sessions
 - Crop, straighten, rotate and flip, with undo and redo
