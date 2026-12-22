@@ -1,0 +1,6 @@
+numpy
+opencv-python-headless
+Pillow
+rawpy>=0.21
+onnxruntime
+pymatting
