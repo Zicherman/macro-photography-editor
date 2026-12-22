@@ -7,6 +7,9 @@ from macro_editor import edits, files, looks, subject
 from macro_editor.session import Session
 
 
+real_detect = subject.detect
+
+
 @pytest.fixture(autouse=True)
 def fake_detector(monkeypatch):
     """A known oval 'insect', so the tests need no model."""
@@ -356,3 +359,22 @@ def test_copied_area_keeps_its_detail_in_shadow():
         out = edits.compose(*pair, np.zeros((400, 1800), np.uint8), e, extra=pair)
         kept.append(fine(out) / fine(photo * 255))
     assert kept[1] > .6 * kept[0] and kept[1] > 1.2
+
+
+def test_parts_in_shadow_are_looked_for_on_a_brighter_copy(monkeypatch):
+    class Net:
+        looks = 0
+
+        def get_inputs(self):
+            return [type("I", (), {"name": "x"})]
+
+        def run(self, _, feed):
+            Net.looks += 1
+            return [(feed["x"].max(axis=1, keepdims=True) > -.2).astype(np.float32)]     # sees only what is bright enough
+    monkeypatch.setattr(subject, "_load_model", lambda progress: Net())
+    photo = np.full((200, 300, 3), .01, np.float32)
+    photo[50:100, 50:100], photo[50:100, 200:250] = .6, .08
+    m = real_detect(photo)
+    assert m[75, 75] > .9 and m[75, 225] > .9 and m[150, 150] < .1 and Net.looks == 2
+    real_detect(np.clip(photo + .3, 0, 1))
+    assert Net.looks == 3                                                                # a bright photo needs one look

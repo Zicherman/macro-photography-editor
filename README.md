@@ -25,7 +25,7 @@ Macro photos often come out flat: the insect blends into the background, fine de
 ## How it works
 
 1. **RAW development.** LibRaw decodes the file. Its tone curve and colors are then fitted to the camera's own embedded preview, and grain is removed in proportion to the measured noise.
-2. **Segmentation.** IS-Net, a neural network running on the CPU through ONNX Runtime, produces a rough mask of the insect.
+2. **Segmentation.** IS-Net, a neural network running on the CPU through ONNX Runtime, produces a rough mask of the insect. Photos with deep shadows get a second look on a brightened copy, which finds legs and claws hidden in the dark.
 3. **Alpha matting.** Closed-form matting refines the edge down to single hairs. Foreground and background colors are estimated separately, so strong edits leave no halo.
 4. **Focus map.** Local detail is measured across the insect, so texture and sharpening are added only where the photo is in focus.
 5. **Eye detection.** A radial-symmetry search finds round shapes, weighted by focus and by distance from the base of the antennae. An ellipse is then fitted to the eye's outline. It is a guess: one click corrects it, and the ellipse can be adjusted by hand.

@@ -59,9 +59,16 @@ def _load_model(progress=None):
 def detect(rgb, progress=None):
     """Rough 0..1 mask of the insect, same size as rgb."""
     net = _load_model(progress)
-    x = (cv2.resize(rgb, (1024, 1024), interpolation=cv2.INTER_AREA) - .5).transpose(2, 0, 1)[None].astype(np.float32)
-    p = net.run(None, {net.get_inputs()[0].name: x})[0][0, 0]
-    p = (p - p.min()) / max(float(p.max() - p.min()), 1e-6)
+    small = np.clip(cv2.resize(rgb, (1024, 1024), interpolation=cv2.INTER_AREA), 0, 1)
+
+    def look(photo):
+        x = (photo - .5).transpose(2, 0, 1)[None].astype(np.float32)
+        p = net.run(None, {net.get_inputs()[0].name: x})[0][0, 0]
+        return (p - p.min()) / max(float(p.max() - p.min()), 1e-6)
+
+    p = look(small)
+    if (small.max(axis=2) < .15).mean() > .03:      # legs and claws in shadow are found on a brightened copy
+        p = np.maximum(p, look(small ** .4))
     return np.clip(cv2.resize(p, rgb.shape[1::-1], interpolation=cv2.INTER_CUBIC), 0, 1)
 
 
@@ -108,7 +115,7 @@ def refine(rgb, mask, add=None, remove=None):
     h, w = mask.shape
     box = np.s_[max(ys.min() - 24, 0):min(ys.max() + 24, h), max(xs.min() - 24, 0):min(xs.max() + 24, w)]
     alpha = np.zeros(mask.shape)
-    alpha[box] = estimate_alpha_cf(rgb[box].astype(np.float64), tri[box], laplacian_kwargs={"epsilon": 1e-6},
+    alpha[box] = estimate_alpha_cf(np.clip(rgb[box], 0, 1).astype(np.float64) ** .6, tri[box], laplacian_kwargs={"epsilon": 1e-6},
                                    cg_kwargs={"maxiter": 600, "rtol": 1e-5})
     alpha = np.clip((alpha - .04) / .92, 0, 1)
     f, b = estimate_foreground_ml(rgb.astype(np.float64), alpha, return_background=True)
