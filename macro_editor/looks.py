@@ -103,7 +103,8 @@ def backdrop(bg, p: Look, s: Stats, k, top, height, width):
     calm = edge_smooth(light, max(4 * k, 1), .0036)
     calm = calm + (blur(calm, 9 * k) - calm) * p.soften
     fine = blur(np.abs(blur(light, .8 * k) - blur(light, 2.5 * k)), 10 * k)
-    light = calm + (light - calm) * smooth(.004, .011, fine)  # what is sharp there, like a leaf, stays sharp
+    dim = np.clip(blur(light, 10 * k) * 2.4, .22, 1)          # in shadow the same detail is a smaller difference
+    light = calm + (light - calm) * smooth(.004, .011, fine / dim)  # what is sharp there, like a leaf, stays sharp
     light = light * p.background
     limit = .62 * min(1, p.background + .12)
     light = np.where(light > limit, limit + (light - limit) * .45, light)  # calm bright patches

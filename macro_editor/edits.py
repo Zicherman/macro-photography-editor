@@ -207,8 +207,10 @@ class Tuner:
                 own = front * m + own * (1 - m)
             if area.base == "insect":      # a shadow beside a leg must not turn blacker than the background round it
                 calm = back * (1 - m) + photo("background") * m if m.any() else back
-                a, b = own @ LUMA, calm @ LUMA
-                own = own + (calm - own) * (smooth(-.015, .015, b - a) * (1 - smooth(.14, .3, b)))[..., None]
+                dark = 1 - smooth(.02, .06, (own - calm) @ LUMA)                  # the bright leg itself does not count
+                dark = (dark * (1 - smooth(.14, .3, calm @ LUMA)))[..., None]
+                lift = blur((calm - own) * dark, 8 * self.k) / (blur(dark[..., 0], 8 * self.k)[..., None] + .02)
+                own = np.maximum(own + lift * dark * smooth(0, .02, lift @ LUMA)[..., None], 0)   # brightness only; the detail stays
             res = res + (self(own, area, top) - res) * k
         return res
 

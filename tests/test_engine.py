@@ -342,3 +342,17 @@ def test_match_light_reaches_the_brightness_of_the_source():
     leg.values["light"] = edits.match_light(e, leg, show())
     assert abs(int(show()[150, 320, 0]) - 110) <= 4
     assert abs(edits.match_light(e, leg, show()) - leg.values["light"]) <= 3
+
+
+def test_copied_area_keeps_its_detail_in_shadow():
+    grain = cv2.GaussianBlur(np.random.default_rng(5).normal(0, 1, (400, 1800)).astype(np.float32), (0, 0), 1.2)
+    fine = lambda x: np.std(x[..., 1].astype(np.float32) - cv2.GaussianBlur(x[..., 1].astype(np.float32), (0, 0), 3))
+    ones, s, kept = np.ones((400, 1800), np.float32), looks.Stats(.03, 1., 0., (.3, .2, .4, .6)), []
+    e = edits.new_edit((0, 0, 1, 1), None)
+    e.areas.append(edits.Area("m1", "", strokes=[edits.Stroke([(0, .5), (1, .5)], 1)], soft=0, base="insect"))
+    for level in (.5, .12):
+        photo = np.dstack([level * (1 + .08 * grain / grain.std())] * 3).astype(np.float32)
+        pair = looks.render_layers(ones, photo, photo, ones, looks.LOOKS["rich"], s)
+        out = edits.compose(*pair, np.zeros((400, 1800), np.uint8), e, extra=pair)
+        kept.append(fine(out) / fine(photo * 255))
+    assert kept[1] > .6 * kept[0] and kept[1] > 1.2
