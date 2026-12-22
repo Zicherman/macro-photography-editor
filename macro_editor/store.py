@@ -59,12 +59,16 @@ def load(path) -> dict | None:
 
 
 def _stroke(d):
-    return edits.Stroke([tuple(p) for p in d["points"]], d["size"], d["erase"])
+    return edits.Stroke([tuple(p) for p in d["points"]], d["size"], d["erase"], d.get("snap", False))
 
 
 def _edit(d):
     areas = [edits.Area(a["id"], a["name"], a["on"], {k: a["values"].get(k, 0) for k in edits.KEYS},
                         [_stroke(s) for s in a["strokes"]], a["soft"],
-                        a.get("base", ""), a.get("snap", False), a.get("shape", "")) for a in d["areas"]]
+                        a.get("base", ""), a.get("snap", False), a.get("shape", ""), tuple(a.get("source", ()))) for a in d["areas"]]
+    for a in areas:             # version 0.6 kept this for the whole area, not for each stroke
+        if a.snap and a.shape and not any(s.snap for s in a.strokes):
+            for s in a.strokes:
+                s.snap = not s.erase
     g = dict(d["geometry"], rect=tuple(d["geometry"]["rect"]))
     return edits.Edit(areas, edits.Geometry(**g), [edits.Eye(**e) for e in d["eyes"]], d["eyes_sure"])

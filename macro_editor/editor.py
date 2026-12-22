@@ -491,6 +491,7 @@ class Editor(QWidget):
         self.sharp_failed = False
         self.extra, self.fine_extra, self.extra_failed = {}, None, False    # for areas that copy another place
         self.sampling = False
+        self.snapped = {}            # strokes that were already drawn in to their edges
         self.selected, self.tab, self.task, self.painting = "all", 0, None, None
         self.fix_strokes, self.busy = [], False
         self.past, self.future, self.saved = [], [], None
@@ -616,6 +617,8 @@ class Editor(QWidget):
         self.copy_note.setWordWrap(True)
         box.addWidget(self.copy_button)
         box.addWidget(self.copy_note)
+        self.match_button = button("בהירות כמו במקור ההעתקה", "level", tip="מכוון את סרגל הבהירות עד שהאזור בהיר כמו המקום שדגמתם", act=self.match_light)
+        box.addWidget(self.match_button)
         self.sliders = {}
         for key, name, low in SLIDERS:
             s = self.sliders[key] = Labeled(name, low, 100)
@@ -708,7 +711,7 @@ class Editor(QWidget):
         self.paint_title = QLabel("סימון אזור חדש")
         self.paint_title.setObjectName("look")
         box.addWidget(self.paint_title)
-        note = QLabel("מציירים על התמונה. גלגלת מגדילה, וגרירה בכפתור הימני מזיזה.")
+        note = QLabel("האדום הוא מה שייערך.\nגלגלת מגדילה, גרירה ימנית מזיזה.")
         note.setObjectName("quiet")
         note.setWordWrap(True)
         box.addWidget(note)
@@ -732,7 +735,7 @@ class Editor(QWidget):
         self.pen_note = QLabel()
         self.pen_note.setObjectName("quiet")
         self.pen_note.setWordWrap(True)
-        self.pen_snap = button("להיצמד לקצוות", "magnet", tip="בסיום, הסימון מצטמצם לחלק שציירו עליו", check=True, act=lambda: self.set_snap(self.pen_snap.isChecked()))
+        self.pen_snap = button("להיצמד לקצוות", "magnet", tip="כל קו חדש מצטמצם לבד לחלק שציירו עליו. קווים קיימים לא משתנים", check=True, act=lambda: self.set_snap(self.pen_snap.isChecked()))
         for x in (self.pen_sample, self.pen_note, self.pen_snap):
             box.addWidget(x)
         self.pen_undo = button("ביטול הקו האחרון", "undo", act=self.undo_stroke)
@@ -749,6 +752,7 @@ class Editor(QWidget):
         if shot is not self.shot or look != self.look:
             self.selected, self.tab, self.painting = "insect", 0, None
             self.fix_strokes = list(shot.fix)
+            self.snapped = {}
             self.tabs.button(0).setChecked(True)
             self.past, self.future = [], []
         self.shot, self.look, self.edit = shot, look, edit
@@ -840,7 +844,7 @@ class Editor(QWidget):
         self.refresh_rows()
 
     def reset_area(self):
-        self.current().base = ""
+        self.current().base, self.current().source = "", ()
         self.current().values.update(dict.fromkeys(edits.KEYS, 0))
         self.commit()
         self.refresh()
@@ -992,14 +996,17 @@ class Editor(QWidget):
         inside = self.live[2][min(int(y * h), h - 1), min(int(x * w), w - 1)] / 255
         if not area.base:
             area.snap, area.soft = True, 0.      # another look needs a close outline; it can be turned off
+            for s in area.strokes:
+                s.snap = not s.erase
         area.base, values = edits.sample(self.edit, x, y, inside, area.id)
         area.values.update(values)
+        area.source = float(x), float(y)
+        self.outline(area)
         area.on, self.sampling = True, False
         if self.painting:
             self.status.setText("הועתק. מציירים על החלק שצריך לקבל את אותה עריכה, ואז מסיימים." if not area.strokes else "הועתק. לחיצה על סיום הסימון מחילה את העריכה.")
         else:
             self.status.setText("הועתק.")
-            self.outline(area)
             self.commit()
         self.refresh()
         self.render()
@@ -1011,16 +1018,34 @@ class Editor(QWidget):
             self.refresh()
 
     def outline(self, area):
-        """Draw a snapped area in to the edges of the part it covers."""
+        """The area's mask, stroke by stroke in their order. Strokes that snap are drawn in to their edges."""
         area.shape = ""
-        if area.snap and area.strokes:
-            rgb = self.shot.original
-            size = rgb.shape[1::-1]
-            off = edits.paint([edits.Stroke(s.points, s.size, not s.erase) for s in area.strokes], size)
-            known = cv2.resize(self.live[2], size, interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255
-            m = subject.snap(rgb, edits.paint(area.strokes, size), off if any(s.erase for s in area.strokes) else None, known)
-            k = min(1, edits.MASK_WIDTH / size[0])
-            area.shape = edits.pack(cv2.resize(m, (round(size[0] * k), round(size[1] * k)), interpolation=cv2.INTER_AREA))
+        if not any(s.snap for s in area.strokes):
+            return
+        size = self.shot.original.shape[1::-1]
+        k = min(1, edits.MASK_WIDTH / size[0])
+        small = round(size[0] * k), round(size[1] * k)
+        mask = np.zeros(small[::-1], np.float32)
+        for s in area.strokes:
+            if s.snap:
+                key = tuple(s.points), s.size
+                if key not in self.snapped:
+                    m = subject.snap(self.shot.original, edits.paint([s], size))
+                    self.snapped[key] = (np.clip(cv2.resize(m, small, interpolation=cv2.INTER_AREA), 0, 1) * 255 + .5).astype(np.uint8)
+                mask = np.maximum(mask, self.snapped[key] / np.float32(255))
+            else:
+                m = edits.paint([edits.Stroke(s.points, s.size)], small)
+                mask = mask * (1 - m) if s.erase else np.maximum(mask, m)
+        area.shape = edits.pack(mask)
+
+    def match_light(self):
+        area = self.current()
+        now = edits.compose(*self.small, self.edit, self.shot.spots, self.extra.get("small"))
+        value = edits.match_light(self.edit, area, now)
+        area.on = True
+        self.sliders["light"].slider.setValue(value)
+        self.commit()
+        self.status.setText("הבהירות הגיעה לקצה הסרגל." if abs(value) == 100 else "הבהירות הותאמה.")
 
     @staticmethod
     def describe(area):
@@ -1046,7 +1071,9 @@ class Editor(QWidget):
 
     def add_stroke(self, stroke):
         if self.painting:
+            stroke.snap = self.painting.snap and not stroke.erase
             self.painting.strokes.append(stroke)
+            self.outline(self.painting)
         else:
             self.fix_strokes.append(stroke)
         self.refresh_canvas()
@@ -1055,6 +1082,7 @@ class Editor(QWidget):
     def undo_stroke(self):
         if self.painting and self.painting.strokes:
             self.painting.strokes.pop()
+            self.outline(self.painting)
             self.refresh_canvas()
             self.refresh_buttons()
 
@@ -1073,7 +1101,6 @@ class Editor(QWidget):
         self.sampling = False
         self.status.setText("")
         if keep and area.strokes:
-            self.outline(area)
             if any(a.id == area.id for a in self.edit.areas):
                 self.edit.areas = [area if a.id == area.id else a for a in self.edit.areas]
             else:
@@ -1167,6 +1194,7 @@ class Editor(QWidget):
         self.copy_button.setVisible(area.manual)
         self.copy_note.setVisible(bool(area.manual and area.base))
         self.copy_note.setText(self.describe(area))
+        self.match_button.setVisible(bool(area.manual and area.source))
         for b in (self.copy_button, self.pen_sample):
             b.setChecked(self.sampling)
         if self.painting:
@@ -1223,7 +1251,7 @@ class Editor(QWidget):
             c.set_mode("paint")
             c.brush, c.erase = self.pen_size.slider.value() / 1000, self.pen_mode.checkedId() == 1
             c.show_picture(source)
-            c.under = self._tint(edits.paint(self.painting.strokes, self.small[2].shape[::-1], self.painting.soft))
+            c.under = self._tint(edits.area_mask(self.painting, self.edit, self.live[2].shape[::-1]))
         elif self.tab == 2:
             c.set_mode("paint")
             c.brush, c.erase = self.fix_size.slider.value() / 1000, self.fix_mode.checkedId() == 1

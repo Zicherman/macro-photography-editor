@@ -320,3 +320,25 @@ def test_snap_finds_the_leg_under_a_rough_stroke():
     assert (got & want).sum() / (got | want).sum() > .85
     flat = np.full_like(rgb, 90)
     assert np.array_equal(subject.snap(flat, stroke), stroke)
+
+
+def test_shadow_beside_a_copied_leg_does_not_turn_black():
+    front, back = np.full((300, 400, 3), 5, np.uint8), np.full((300, 400, 3), 24, np.uint8)    # deep shadow: the insect's look is darker
+    front[140:160, 100:300] = 120                                                              # and the leg in it
+    e = edits.new_edit((0, 0, 1, 1), None)
+    e.areas.append(edits.Area("m1", "", strokes=[edits.Stroke([(.3, .5), (.7, .5)], .2)], soft=0, base="insect"))
+    out = edits.compose(front, back, np.zeros((300, 400), np.uint8), e, extra=(front, back))
+    assert out.min() >= 22 and out[150, 200, 0] >= 118
+
+
+def test_match_light_reaches_the_brightness_of_the_source():
+    front = np.full((300, 400, 3), 110, np.uint8)
+    front[:, 200:] = 45
+    e = edits.new_edit((0, 0, 1, 1), None)
+    leg = edits.Area("m1", "", strokes=[edits.Stroke([(.8, .5)], .1)], soft=0, base="insect", source=(.2, .5))
+    e.areas.append(leg)
+    alpha = np.full((300, 400), 255, np.uint8)
+    show = lambda: edits.compose(front, front, alpha, e, extra=(front, front))
+    leg.values["light"] = edits.match_light(e, leg, show())
+    assert abs(int(show()[150, 320, 0]) - 110) <= 4
+    assert abs(edits.match_light(e, leg, show()) - leg.values["light"]) <= 3

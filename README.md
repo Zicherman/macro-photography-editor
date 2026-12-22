@@ -29,7 +29,7 @@ Macro photos often come out flat: the insect blends into the background, fine de
 3. **Alpha matting.** Closed-form matting refines the edge down to single hairs. Foreground and background colors are estimated separately, so strong edits leave no halo.
 4. **Focus map.** Local detail is measured across the insect, so texture and sharpening are added only where the photo is in focus.
 5. **Eye detection.** A radial-symmetry search finds round shapes, weighted by focus and by distance from the base of the antennae. An ellipse is then fitted to the eye's outline. It is a guess: one click corrects it, and the ellipse can be adjusted by hand.
-6. **Mask correction.** GrabCut extends a brush stroke to the whole body part it touches. Areas painted with the copy brush are drawn in to whatever stands out from its local surroundings.
+6. **Mask correction.** GrabCut extends a brush stroke to the whole body part it touches. Brush strokes on a painted area are drawn in to the part they cover, by matting outward from the middle of the stroke.
 7. **Rendering.** Insect and background are edited as separate layers in CIELAB. Full-size files are processed in strips to limit memory use.
 
 The editing rules (gentle color, detail only where in focus, calm backgrounds, room in front of the insect) are based on published guides by macro photographers.

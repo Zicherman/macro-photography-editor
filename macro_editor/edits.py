@@ -12,6 +12,7 @@ from .tools import blur, fit, smooth
 
 KEYS = ("light", "contrast", "color", "warmth", "sharp", "blur")
 REF = 1800
+LUMA = np.float32([.299, .587, .114])
 MASK_WIDTH = 1500
 
 
@@ -20,6 +21,7 @@ class Stroke:
     points: list          # shares of the photo
     size: float           # diameter as a share of the photo's width
     erase: bool = False
+    snap: bool = False    # hold on to the edges of the part it covers
 
 
 @dataclass
@@ -50,8 +52,9 @@ class Area:
     strokes: list = field(default_factory=list)   # painted areas only
     soft: float = .012
     base: str = ""          # "insect" or "background": the area gets the look that this layer has in the version
-    snap: bool = False      # hold on to the edges of what was painted over
-    shape: str = ""         # the snapped mask, a PNG as text
+    snap: bool = False      # new strokes hold on to edges
+    shape: str = ""         # the finished mask when some strokes do, a PNG as text
+    source: tuple = ()      # the place it was copied from
 
     @property
     def manual(self):
@@ -197,11 +200,15 @@ class Tuner:
             k = self._mask(area, top, m.shape[0])[..., None]
             if not k.any():
                 continue
-            own = photo(area.base)
+            own, calm = photo(area.base), None
             if area.base == "background":
                 own = back * (1 - m) + own * m
             elif front is not None:
                 own = front * m + own * (1 - m)
+            if area.base == "insect":      # a shadow beside a leg must not turn blacker than the background round it
+                calm = back * (1 - m) + photo("background") * m if m.any() else back
+                a, b = own @ LUMA, calm @ LUMA
+                own = own + (calm - own) * (smooth(-.015, .015, b - a) * (1 - smooth(.14, .3, b)))[..., None]
             res = res + (self(own, area, top) - res) * k
         return res
 
@@ -290,6 +297,19 @@ def _compose(insect, background, alpha, edit, extra):
     h, w = alpha.shape
     res = Tuner(edit, w, h).blend(insect.astype(np.float32) / 255, background.astype(np.float32) / 255, a, 0, _photo(extra))
     return (np.clip(res, 0, 1) * 255 + .5).astype(np.uint8)
+
+
+def match_light(edit: Edit, area: Area, picture):
+    """The "light" value at which the area is as bright as the place it was copied from. picture: the edit as it looks now."""
+    h, w = picture.shape[:2]
+    light = cv2.cvtColor(picture.astype(np.float32) / 255, cv2.COLOR_RGB2LAB)[..., 0] / 100
+    x, y, r = area.source[0] * w, area.source[1] * h, max(.012 * w, 3)
+    there = light[max(int(y - r), 0):int(y + r) + 1, max(int(x - r), 0):int(x + r) + 1]
+    m = area_mask(area, edit, (w, h)) > .6
+    if not m.any() or not there.size:
+        return area.values["light"]
+    want, have = (float(np.clip(np.median(v), .02, .98)) for v in (there, light[m]))
+    return int(np.clip(round(area.values["light"] - 100 * np.log2(np.log(want) / np.log(have)) / 1.15), -100, 100))
 
 
 # ---- small flaws
