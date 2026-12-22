@@ -1,7 +1,7 @@
 """Manual editing: areas with their own settings, painted masks, crop, angle. Same result small and full size."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
@@ -18,6 +18,25 @@ class Stroke:
     points: list          # shares of the photo
     size: float           # diameter as a share of the photo's width
     erase: bool = False
+
+
+@dataclass
+class Eye:
+    x: float
+    y: float
+    rx: float             # radii as shares of the photo's width
+    ry: float
+    angle: float = 0.     # degrees
+
+
+@dataclass
+class Spot:
+    """A small round flaw, covered with a piece of the photo from (dx, dy) away."""
+    x: float
+    y: float
+    r: float              # share of the width
+    dx: float
+    dy: float
 
 
 @dataclass
@@ -49,7 +68,6 @@ class Edit:
     areas: list
     geometry: Geometry
     eyes: list
-    eye_size: float = .035
     eyes_sure: bool = False   # False while the eye is only the program's guess
 
     def area(self, name):
@@ -60,9 +78,9 @@ class Edit:
         return any(a.on and any(a.values.values()) for a in self.areas)
 
 
-def new_edit(rect, eye, eye_size=.035, sure=False) -> Edit:
+def new_edit(rect, eye: Eye | None, sure=False) -> Edit:
     areas = [Area("all", "כל התמונה"), Area("insect", "החרק"), Area("eye", "העין"), Area("background", "הרקע")]
-    return Edit(areas, Geometry(tuple(rect)), [tuple(eye)] if eye else [], eye_size, sure)
+    return Edit(areas, Geometry(tuple(rect)), [replace(eye)] if eye else [], sure)
 
 
 # ---- masks
@@ -86,10 +104,12 @@ def area_mask(area: Area, edit: Edit, size):
     w, h = size
     if area.id == "eye":
         m = np.zeros((h, w), np.float32)
-        r = edit.eye_size * w
         gx, gy = np.arange(w, dtype=np.float32)[None], np.arange(h, dtype=np.float32)[:, None]
-        for x, y in edit.eyes:
-            m = np.maximum(m, 1 - smooth(.72, 1.15, np.hypot(gx - x * w, gy - y * h) / r))
+        for e in edit.eyes:
+            c, s = np.cos(np.radians(e.angle)), np.sin(np.radians(e.angle))
+            dx, dy = gx - e.x * w, gy - e.y * h
+            d = np.hypot((dx * c + dy * s) / max(e.rx * w, .5), (dy * c - dx * s) / max(e.ry * w, .5))
+            m = np.maximum(m, 1 - smooth(.88, 1.12, d))
         return m.astype(np.float32)
     return paint(area.strokes, size, area.soft)
 
@@ -159,8 +179,12 @@ class Tuner:
         return np.clip(cv2.cvtColor(out, cv2.COLOR_LAB2RGB), 0, 1)
 
 
-def compose(insect, background, alpha, edit=None):
+def compose(insect, background, alpha, edit=None, spots=()):
     """The whole edited photo (uint8) from its two finished layers."""
+    return heal(_compose(insect, background, alpha, edit), spots)
+
+
+def _compose(insect, background, alpha, edit):
     a = alpha.astype(np.float32)[..., None] / (255 if alpha.dtype == np.uint8 else 1)
     if edit is None or not edit.changed:
         return (insect * a + background * (1 - a) + .5).astype(np.uint8)
@@ -169,6 +193,76 @@ def compose(insect, background, alpha, edit=None):
     s = t(insect.astype(np.float32) / 255, "insect")
     b = t(background.astype(np.float32) / 255, "background")
     return (np.clip(s * a + b * (1 - a), 0, 1) * 255 + .5).astype(np.uint8)
+
+
+# ---- small flaws
+
+def _ring(img, cx, cy, r):
+    """Pixel values on a thin ring, or None when it leaves the photo."""
+    h, w = img.shape[:2]
+    if cx - r < 1 or cy - r < 1 or cx + r > w - 2 or cy + r > h - 2:
+        return None
+    t = np.arange(24) * np.pi / 12
+    return img[np.round(cy + r * np.sin(t)).astype(int), np.round(cx + r * np.cos(t)).astype(int)].astype(np.float32)
+
+
+def make_spot(img, x, y, r, others=()) -> Spot:
+    """Choose the nearby piece that best continues what is round the flaw. img: the small original."""
+    h, w = img.shape[:2]
+    soft = cv2.GaussianBlur(img, (0, 0), max(r * w * .12, .6))
+    cx, cy, rad = x * w, y * h, max(r * w, 2)
+    here = [_ring(soft, cx, cy, rad * k) for k in (1.15, 1.45)]
+    best = None
+    for far in (2.4, 3.2, 4.2, 5.5, 7.5):
+        for t in np.arange(20) * np.pi / 10:
+            dx, dy = far * rad * np.cos(t), far * rad * np.sin(t)
+            if any(np.hypot(cx + dx - o.x * w, cy + dy - o.y * h) < rad + o.r * w for o in others):
+                continue
+            there = [_ring(soft, cx + dx, cy + dy, rad * k) for k in (1.15, 1.45)]
+            core = [_ring(soft, cx + dx, cy + dy, rad * k) for k in (.35, .75)]
+            if any(v is None for v in there + core):
+                continue
+            cost = sum(np.abs(a - b).mean() for a, b in zip(here, there) if a is not None)
+            flat = np.mean([np.abs(c - there[0].mean(0)).mean() for c in core])   # nothing of its own inside
+            near = np.mean([a.std(0).mean() for a in here if a is not None] or [0])
+            cost += max(flat - near, 0) * .8 + far * .25
+            if best is None or cost < best[0]:
+                best = cost, dx, dy
+    _, dx, dy = best or (0, 0., 0.)
+    return Spot(float(x), float(y), float(r), float(dx / w), float(dy / h))
+
+
+def heal(img, spots):
+    """Cover the flaws. Works on uint8 and uint16, at any size."""
+    if not spots:
+        return img
+    img = img.copy()
+    h, w = img.shape[:2]
+    top = np.iinfo(img.dtype).max
+    for s in spots:
+        r = max(s.r * w, 1.5)
+        pad = int(np.ceil(r * 1.35)) + 2
+        cx, cy = int(round(s.x * w)), int(round(s.y * h))
+        sx, sy = cx + int(round(s.dx * w)), cy + int(round(s.dy * h))
+        # the part of the patch for which both places are inside the photo
+        l = min(pad, cx, sx)
+        t = min(pad, cy, sy)
+        q = min(pad, w - 1 - cx, w - 1 - sx)
+        b = min(pad, h - 1 - cy, h - 1 - sy)
+        if min(l, t, q, b) < 0 or (not s.dx and not s.dy):
+            continue
+        old = img[cy - t:cy + b + 1, cx - l:cx + q + 1].astype(np.float32)
+        new = img[sy - t:sy + b + 1, sx - l:sx + q + 1].astype(np.float32)
+        gx, gy = np.meshgrid(np.arange(-l, q + 1, dtype=np.float32) / r, np.arange(-t, b + 1, dtype=np.float32) / r)
+        d = np.hypot(gx, gy)
+        rim = (d > 1.02) & (d < 1.35)
+        if rim.sum() > 8:  # match brightness and its slope to the surroundings
+            basis = np.stack([gx[rim], gy[rim], np.ones(rim.sum(), np.float32)], 1)
+            c = np.linalg.lstsq(basis, (old - new)[rim], rcond=None)[0]
+            new = new + gx[..., None] * c[0] + gy[..., None] * c[1] + c[2]
+        m = (1 - smooth(.85, 1.15, d))[..., None]
+        img[cy - t:cy + b + 1, cx - l:cx + q + 1] = np.clip(old + (new - old) * m + .5, 0, top).astype(img.dtype)
+    return img
 
 
 # ---- crop, angle, flip

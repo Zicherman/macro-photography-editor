@@ -131,7 +131,7 @@ def test_edit_is_the_same_small_and_full_size(tmp_path):
     p = tmp_path / "big.jpg"
     Image.fromarray(photo(3600, 2400)).save(p, quality=95)
     s = Session(p)
-    e = edits.new_edit((.1, .1, .7, .7), (.45, .5))
+    e = edits.new_edit((.1, .1, .7, .7), edits.Eye(.45, .5, .05, .03, 30))
     e.area("insect").values.update(light=40, warmth=30, sharp=20)
     e.area("background").values.update(light=-30, color=-50, blur=40)
     e.area("eye").values.update(light=30)
@@ -209,3 +209,50 @@ def test_denoise_spares_clean_photos_and_calms_grain():
 def test_unsupported_file(tmp_path):
     with pytest.raises(ValueError):
         files.load(tmp_path / "x.txt")
+
+
+@pytest.mark.parametrize("truth", [(.5, .5, .04, .025, 20.), (.4, .55, .03, .03, 0.), (.6, .45, .05, .03, 100.)])
+def test_ellipse_is_fitted_to_the_eye(truth):
+    im = np.full((800, 1200, 3), (.7, .65, .5), np.float32)
+    x, y, a, b, t = truth
+    cv2.ellipse(im, ((x * 1200, y * 800), (2 * a * 1200, 2 * b * 1200), t), (.15, .1, .1), -1, cv2.LINE_AA)
+    im = np.clip(im + np.random.default_rng(0).normal(0, .02, im.shape), 0, 1).astype(np.float32)
+    e = subject.fit_eye(im, x + .008, y - .01, .034)
+    got, want = (edits.area_mask(edits.Area("eye", ""), edits.Edit([], None, [edits.Eye(*v)]), (1200, 800)) > .5 for v in (e, truth))
+    assert (got & want).sum() / (got | want).sum() > .9
+
+
+def test_no_outline_gives_a_circle():
+    im = np.full((400, 600, 3), .5, np.float32)
+    assert subject.fit_eye(im, .5, .5, .03) == (.5, .5, .03, .03, 0.)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+def test_flaws_are_covered_and_nothing_else_changes(dtype):
+    top = np.iinfo(dtype).max
+    gy, gx = np.mgrid[:600, :900]
+    clean = np.dstack([.3 + gx / 2500, .4 + gy / 2000, .3 + gx / 3000]) + np.random.default_rng(0).normal(0, .006, (600, 900, 3))
+    im = (np.clip(clean, 0, 1) * top).astype(dtype)
+    dirty = im.copy()
+    cv2.circle(dirty, (300, 200), 7, (0, 0, 0), -1)
+    cv2.circle(dirty, (4, 590), 6, (top, top, top), -1)      # in the corner
+    small = (dirty / (top / 255)).astype(np.uint8)
+    spots = [edits.make_spot(small, 300 / 900, 200 / 600, 11 / 900), edits.make_spot(small, 4 / 900, 590 / 600, 10 / 900)]
+    out = edits.heal(dirty, spots)
+    near = np.hypot(gx - 300, gy - 200) < 11
+    assert np.abs(out[near].astype(float) - im[near]).mean() / top < .02
+    far = (np.hypot(gx - 300, gy - 200) > 14) & (np.hypot(gx - 4, gy - 590) > 14)
+    assert np.array_equal(out[far], dirty[far]) and out.dtype == dtype
+
+
+def test_flaws_are_covered_in_the_full_size_file(tmp_path):
+    im = photo(3600, 2400)
+    cv2.circle(im, (400, 300), 22, (255, 255, 255), -1)
+    p = tmp_path / "d.jpg"
+    Image.fromarray(im).save(p, quality=95)
+    s = Session(p)
+    spot = edits.make_spot((s.small * 255).astype(np.uint8), 400 / 3600, 300 / 2400, 32 / 3600)
+    e = edits.new_edit((.05, .05, .5, .5), None)
+    out = s.render_full("natural", edit=e, spots=[spot])
+    assert out.shape[:2] == (1200, 1800)
+    assert np.abs(out[180, 220].astype(int) - out[260, 420]).max() < 25

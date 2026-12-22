@@ -42,6 +42,8 @@ test_worker.__test__ = False
 @pytest.fixture
 def window(monkeypatch, tmp_path):
     monkeypatch.setattr(engine.Engine, "target", staticmethod(test_worker))
+    monkeypatch.setenv("MACRO_EDITOR_DATA", str(tmp_path / "data"))
+    monkeypatch.setattr(subject, "fit_eye", lambda im, x, y, r, a=None: (x, y, r, r * .7, 0.))
     QSettings.setPath(QSettings.Format.NativeFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
     q = QApplication.instance() or QApplication([])
     w = gui.Window()
@@ -228,7 +230,7 @@ def test_first_click_replaces_the_guessed_eye(window, tmp_path):
     ed.choose("eye")
     assert ed.eye_pick.isChecked() and len(ed.edit.eyes) == 1
     ed.pick_eye(.25, .25)
-    assert ed.edit.eyes == [(.25, .25)] and one.eye == (.25, .25)
+    assert [(e.x, e.y) for e in ed.edit.eyes] == [(.25, .25)] and one.eye == (.25, .25)
     ed.pick_eye(.6, .6)
     assert len(ed.edit.eyes) == 2
 
@@ -238,3 +240,74 @@ def test_saves_every_format(name, mode, tmp_path):
     out = files.save(tmp_path / name, np.zeros((20, 30, 3), np.uint8))
     with Image.open(out) as im:
         assert im.format == mode and im.size == (30, 20)
+
+
+def test_edits_come_back_after_closing(window, tmp_path):
+    photo = shot(tmp_path / "חגב 4.9.2026.jpg")
+    window.add([photo])
+    one, ed = window.shot(), window.editor
+    window.wait(lambda: len(one.views) == 4 and not one.busy)
+    window.choose_look("drama")
+    window.move_eye(.4, .3)
+    window.turn(2)
+    window.open_editor()
+    ed.sliders["light"].slider.setValue(33)
+    ed.start_paint(None)
+    ed.add_stroke(edits.Stroke([(.1, .1), (.2, .1)], .1))
+    ed.finish_paint(True)
+    ed.reshape(edits.turn_right)
+    ed.pick_spot(.7, .7)
+    ed.add_stroke(edits.Stroke([(.1, .5)], .05))
+    ed.apply_fix()
+    window.wait(lambda: len(one.views) == 4 and not one.busy)
+    window.close_editor()
+    window.write_edits()
+    before = photo.read_bytes()
+    again = gui.Shot(photo)
+    for k in ("look", "eye", "eye_shape", "eye_sure", "facing", "fix", "spots", "edits"):
+        assert getattr(again, k) == getattr(one, k), k
+    assert again.edits["drama"].area("insect").values["light"] == 33
+    moved = tmp_path / "other"
+    moved.mkdir()
+    assert gui.Shot(photo.rename(moved / photo.name)).edits == one.edits
+    assert (moved / photo.name).read_bytes() == before
+    again.path = moved / photo.name
+    again.forget()
+    assert not gui.Shot(again.path).edits
+
+
+def test_damaged_saved_edits_do_not_stop_the_photo(window, tmp_path):
+    from macro_editor import store
+    p = shot(tmp_path / "a.jpg")
+    file = store._file(p)
+    file.parent.mkdir(parents=True)
+    file.write_text("{broken")
+    assert gui.Shot(p).edits == {}
+
+
+def test_the_ellipse_can_be_dragged(window, tmp_path):
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtTest import QTest
+    window.add([shot(tmp_path / "a.jpg")])
+    one, ed = window.shot(), window.editor
+    window.wait(lambda: len(one.views) == 4 and not one.busy)
+    window.open_editor()
+    ed.choose("eye")
+    ed.pick_eye(.5, .5)
+    c, e = ed.canvas, ed.edit.eyes[0]
+    e.rx, e.ry, e.angle = .1, .08, 0.
+
+    def drag(a, b):
+        QTest.mousePress(c, Qt.MouseButton.LeftButton, pos=a.toPoint())
+        QTest.mouseMove(c, b.toPoint())
+        QTest.mouseRelease(c, Qt.MouseButton.LeftButton, pos=b.toPoint())
+    centre, ends = c._eye_points(e)
+    drag(centre, centre + QPointF(30, 0))
+    assert e.x > .51
+    centre, ends = c._eye_points(e)
+    drag(ends["ry", 1], ends["ry", 1] + QPointF(0, 20))
+    assert e.ry > .09 and e.rx == .1
+    centre, ends = c._eye_points(e)
+    drag(ends["turn", 1], centre + QPointF(0, 90))
+    assert abs(e.angle - 90) < 4 and len(ed.edit.eyes) == 1
+    assert one.eye[0] == e.x

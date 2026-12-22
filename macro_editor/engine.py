@@ -45,12 +45,12 @@ def worker(pipe):
                 report("fixing")
                 session.refine(args["fix"])
             if kind == "analyse":
-                report("eye", (session.eye, session.eye_size, session.found_insect, session.frame, session.view_alpha()))
+                report("eye", (session.eye, session.eye_shape, session.eye_rough, session.found_insect, session.frame, session.view_alpha()))
                 for look in LOOKS:
                     report("view", (look, session.view_layers(look)))
                 result = None
             else:
-                result = session.export_to(args["look"], args["target"], edit=args["edit"],
+                result = session.export_to(args["look"], args["target"], edit=args["edit"], spots=args["spots"],
                                            progress=lambda x: report("save", int(x * 100)))
             pipe.send(("done", task, result, None))
         except (BrokenPipeError, ConnectionError):

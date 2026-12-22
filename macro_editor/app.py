@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QFrame, 
                                QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QScrollArea,
                                QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
-from . import edits, files
+from . import edits, files, store, subject
 from .editor import Editor
 from .engine import Engine, open_log
 from .looks import LOOKS, crop_box
@@ -88,11 +88,24 @@ class Shot:
         self.edits = {}         # look -> Edit, once it was opened for editing
         self.fix = []           # strokes that correct the insect's outline
         self.eye, self.facing = None, 0
-        self.eye_size, self.eye_sure = .035, False
+        self.eye_shape, self.eye_sure = None, False
+        self.eye_rough = .03    # expected radius, for fitting an ellipse to a click
+        self.spots = []         # small flaws to cover, in all versions
         self.frame = (0, 0, 1, 1)
         self.found, self.error, self.look = True, None, "natural"
         self.busy, self.stage = False, ""
         self.pictures = {}      # look -> finished pixmap for the cards
+        self.__dict__.update(store.load(path) or {})
+
+    def remember(self):
+        used = self.edits or self.eye_sure or self.facing or self.fix or self.spots or self.look != "natural"
+        store.save(self.path, {k: getattr(self, k) for k in ("look", "eye", "eye_shape", "eye_sure", "facing", "fix", "spots", "edits")} if used else None)
+
+    def forget(self):
+        self.edits, self.fix, self.spots, self.pictures = {}, [], [], {}
+        self.eye, self.eye_shape, self.eye_sure, self.facing, self.look = None, None, False, 0, "natural"
+        self.views, self.error = {}, None
+        self.remember()
 
     def suggest(self, look):
         return crop_box(self.alpha.shape[::-1], self.frame, LOOKS[look], self.eye, self.facing)
@@ -102,7 +115,7 @@ class Shot:
             return None
         if look not in self.pictures:
             e = self.edits.get(look)
-            whole = edits.compose(*self.views[look], self.alpha, e)
+            whole = edits.compose(*self.views[look], self.alpha, e, self.spots)
             self.pictures[look] = pixmap(edits.place(whole, e.geometry if e else edits.Geometry(self.suggest(look))))
         return self.pictures[look]
 
@@ -120,6 +133,9 @@ class Window(QMainWindow):
         self.engine.message.connect(self.on_message)
         self.working = None             # (task number, "analyse" or "save", shot)
         self.waiting_save = None
+        self.unsaved = set()            # photos whose edits are not on the disk yet
+        self.keeper = QTimer(self, singleShot=True, interval=700)
+        self.keeper.timeout.connect(self.write_edits)
         self.quick = QThreadPool()      # small list pictures
         self.quick.setMaxThreadCount(1)
         self.thumbs = set()
@@ -132,6 +148,7 @@ class Window(QMainWindow):
         self.editor.leave.connect(self.close_editor)
         self.editor.save.connect(self.save)
         self.editor.changed.connect(self.edit_changed)
+        self.editor.spots_changed.connect(self.spots_changed)
         self.editor.fix_wanted.connect(self.fix_outline)
         self.pages.addWidget(self.editor)
         self.setCentralWidget(self.pages)
@@ -149,6 +166,10 @@ class Window(QMainWindow):
             a.setShortcut(QKeySequence(keys))
             a.triggered.connect(act)
             menu.addAction(a)
+        more = self.menuBar().addMenu("עריכה")
+        self.forget_action = QAction("מחיקת כל העריכות של התמונה", self)
+        self.forget_action.triggered.connect(self.forget_edits)
+        more.addAction(self.forget_action)
 
     def _welcome(self):
         page = QWidget()
@@ -163,7 +184,9 @@ class Window(QMainWindow):
         info = QLabel("אפשר לפתוח RAW של Canon, JPEG או TIFF, וגם כמה תמונות יחד.")
         info.setObjectName("quiet")
         pick = button("בחירת תמונות", "folder", main=True, act=self.pick_files)
-        for w in (icon, title, info, pick):
+        last = button("המשך מהפעם הקודמת", "refresh", act=lambda: self.add(self.last_photos()))
+        last.setVisible(bool(self.last_photos()))
+        for w in (icon, title, info, pick, last):
             box.addWidget(w, 0, Qt.AlignmentFlag.AlignHCenter)
         return page
 
@@ -279,6 +302,35 @@ class Window(QMainWindow):
         label.setStyleSheet("font-weight: 500;")
         return label
 
+    # ---- remembering
+
+    def last_photos(self):
+        names = self.settings.value("last", []) or []
+        return [n for n in ([names] if isinstance(names, str) else names) if Path(n).is_file()]
+
+    def keep(self, shot=None):
+        """Write the photo's edits to the disk soon."""
+        shot = shot or self.shot()
+        if shot:
+            self.unsaved.add(shot)
+            self.keeper.start()
+
+    def write_edits(self):
+        while self.unsaved:
+            self.unsaved.pop().remember()
+
+    def forget_edits(self):
+        shot = self.shot()
+        if not shot or shot.busy or self.saving:
+            return
+        if QMessageBox.question(self, "עורך מאקרו", f"למחוק את כל העריכות של {shot.path.name}? הקובץ עצמו לא ישתנה.") != QMessageBox.StandardButton.Yes:
+            return
+        shot.forget()
+        self.unsaved.discard(shot)
+        self.pages.setCurrentIndex(1)
+        self.next_task()
+        self.refresh()
+
     # ---- adding photos
 
     def dragEnterEvent(self, e):
@@ -323,6 +375,7 @@ class Window(QMainWindow):
             job.signals.done.connect(self.on_thumb)
             job.signals.done.connect(lambda *_, job=job: self.thumbs.discard(job))
             self.quick.start(job)
+        self.settings.setValue("last", [str(s.path) for s in self.shots][-40:])
         self.list.setFixedHeight(92 if len(self.shots) <= 2 else 176)
         self.pages.setCurrentIndex(1)
         self.list.setCurrentRow(first)
@@ -376,9 +429,9 @@ class Window(QMainWindow):
         if name == "opened":
             shot.original = (np.clip(value, 0, 1) * 255 + .5).astype(np.uint8)
         elif name == "eye":
-            eye, size, shot.found, shot.frame, shot.alpha = value
-            shot.eye_size = size if not shot.eye else shot.eye_size
-            shot.eye = shot.eye or eye
+            eye, shape, shot.eye_rough, shot.found, shot.frame, shot.alpha = value
+            if not shot.eye:
+                shot.eye, shot.eye_shape = eye, shape
         elif name == "view":
             shot.views[value[0]] = value[1]
             shot.pictures.pop(value[0], None)
@@ -409,20 +462,24 @@ class Window(QMainWindow):
     def choose_look(self, look):
         if self.shot():
             self.shot().look = look
+            self.keep()
             self.refresh()
 
     def move_eye(self, x, y):
         shot = self.shot()
         if shot and shot.eye:
-            shot.eye, shot.eye_sure = (x, y), True
+            shot.eye_shape = edits.Eye(*subject.fit_eye(shot.original / np.float32(255), x, y, shot.eye_rough))
+            shot.eye, shot.eye_sure = (shot.eye_shape.x, shot.eye_shape.y), True
             for e in shot.edits.values():
-                e.eyes, e.eyes_sure = [(x, y)], True
+                e.eyes, e.eyes_sure = [copy.copy(shot.eye_shape)], True
+            self.keep()
             shot.pictures.clear()
             self.refresh()
 
     def turn(self, button):
         if self.shot():
             self.shot().facing = button - 1
+            self.keep()
             self.shot().pictures.clear()
             self.refresh()
 
@@ -434,7 +491,7 @@ class Window(QMainWindow):
             return
         look = shot.look
         if look not in shot.edits:
-            e = shot.edits[look] = edits.new_edit(shot.suggest(look), shot.eye, shot.eye_size, shot.eye_sure)
+            e = shot.edits[look] = edits.new_edit(shot.suggest(look), shot.eye_shape, shot.eye_sure)
             whole = e.geometry.rect == (0, 0, 1, 1)
             e.geometry.ratio = "original" if whole or not LOOKS[look].portrait else "4:5"
         self.editor.open(shot, look, shot.edits[look])
@@ -444,12 +501,19 @@ class Window(QMainWindow):
         shot = self.shot()
         shot.pictures.pop(self.editor.look, None)
         e = self.editor.edit
-        if e.eyes and e.eyes_sure and e.eyes[0] != shot.eye:  # the other versions and the suggested crops follow
-            shot.eye, shot.eye_sure = e.eyes[0], True
+        if e.eyes and e.eyes_sure and e.eyes[0] != shot.eye_shape:  # the other versions and the suggested crops follow
+            shot.eye_shape = copy.copy(e.eyes[0])
+            shot.eye, shot.eye_sure = (shot.eye_shape.x, shot.eye_shape.y), True
             shot.pictures.clear()
             for other in shot.edits.values():
                 if other is not e:
-                    other.eyes, other.eyes_sure = list(e.eyes), True
+                    other.eyes, other.eyes_sure = copy.deepcopy(e.eyes), True
+
+        self.keep(shot)
+
+    def spots_changed(self):
+        self.shot().pictures.clear()
+        self.keep()
 
     def close_editor(self):
         self.editor.commit()
@@ -458,12 +522,14 @@ class Window(QMainWindow):
         if e and not e.changed and not e.areas[4:] and e.geometry.rect == shot.suggest(look) and not (e.geometry.angle or e.geometry.flip or e.geometry.quarter):
             del shot.edits[look]  # nothing was changed: keep following the eye and direction
         shot.pictures.pop(look, None)
+        self.keep(shot)
         self.pages.setCurrentIndex(1)
         self.refresh()
 
     def fix_outline(self, strokes):
         shot = self.shot()
         shot.fix, shot.views, shot.pictures = strokes, {}, {}
+        self.keep(shot)
         self.editor.set_busy(True, "מעדכן את הסימון של החרק")
         self.next_task()
 
@@ -538,7 +604,7 @@ class Window(QMainWindow):
 
         self.editor.commit()
         self.waiting_save = shot, {"look": shot.look, "eye": shot.eye, "facing": shot.facing, "target": target,
-                                   "edit": copy.deepcopy(shot.edits.get(shot.look))}
+                                   "edit": copy.deepcopy(shot.edits.get(shot.look)), "spots": list(shot.spots)}
         self.editor.set_busy(True, "שומר בגודל מלא")
         self.next_task()
 
@@ -565,6 +631,8 @@ class Window(QMainWindow):
             e.ignore()
             return
         self.hide()
+        self.editor.commit()
+        self.write_edits()
         self.quick.clear()
         self.quick.waitForDone()
         self.editor.pool.waitForDone()

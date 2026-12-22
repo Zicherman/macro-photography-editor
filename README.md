@@ -14,6 +14,8 @@ Macro photos often come out flat: the insect blends into the background, fine de
 - Suggests four versions: Natural, Dramatic, Rich color and Close-up
 - Masks the insect automatically, and lets you correct the mask with a rough brush stroke
 - Edits each area separately: whole photo, insect, eye, background, and any number of hand-painted masks
+- Removes dust spots with one click
+- Remembers every photo's edits between sessions
 - Crop, straighten, rotate and flip, with undo and redo
 - Saves JPEG, PNG or 16-bit TIFF, and never overwrites the original
 
@@ -25,7 +27,7 @@ Macro photos often come out flat: the insect blends into the background, fine de
 2. **Segmentation.** IS-Net, a neural network running on the CPU through ONNX Runtime, produces a rough mask of the insect.
 3. **Alpha matting.** Closed-form matting refines the edge down to single hairs. Foreground and background colors are estimated separately, so strong edits leave no halo.
 4. **Focus map.** Local detail is measured across the insect, so texture and sharpening are added only where the photo is in focus.
-5. **Eye detection.** A radial-symmetry search finds round shapes, weighted by focus and by distance from the base of the antennae. It is a guess, and one click corrects it.
+5. **Eye detection.** A radial-symmetry search finds round shapes, weighted by focus and by distance from the base of the antennae. An ellipse is then fitted to the eye's outline. It is a guess: one click corrects it, and the ellipse can be adjusted by hand.
 6. **Mask correction.** GrabCut extends a brush stroke to the whole body part it touches.
 7. **Rendering.** Insect and background are edited as separate layers in CIELAB. Full-size files are processed in strips to limit memory use.
 
@@ -62,6 +64,6 @@ python -m pytest
 
 ## Status
 
-A work in progress. The interface is in Hebrew. Planned next: saving edits between sessions, elliptical eye masks and dust-spot removal.
+A work in progress. The interface is in Hebrew.
 
 Built with Claude as an exercise in AI-assisted development.

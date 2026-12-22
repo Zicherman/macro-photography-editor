@@ -24,7 +24,7 @@ class Session:
         self.mask = subject.detect(self.small, lambda share: step("download %d" % (share * 100), self))
         step("found", self)
         self.facing = 0
-        self.eye, self.eye_size = None, .035
+        self.eye, self.eye_shape = None, None
         self.fix = None
         self.refine([])
 
@@ -50,8 +50,10 @@ class Session:
         base = self.mask if not fix else self.alpha
         self.frame = looks.bounds(subject.reach(self.small, self.alpha, np.minimum(base, 1)).astype(np.float32))
         if self.eye is None:
-            *eye, self.eye_size = subject.guess_eye(self.small, self.alpha, self.mask, self.focus, self.frame)
-            self.eye = tuple(eye)
+            x, y, r = subject.guess_eye(self.small, self.alpha, self.mask, self.focus, self.frame)
+            self.eye_rough = r
+            self.eye_shape = edits.Eye(*subject.fit_eye(self.small, x, y, r, self.alpha))
+            self.eye = self.eye_shape.x, self.eye_shape.y
         self.fix = list(fix)
         self._layers = None
 
@@ -76,11 +78,11 @@ class Session:
     def view_alpha(self):
         return (np.clip(fit(self.alpha, self.view_size), 0, 1) * 255 + .5).astype(np.uint8)
 
-    def preview(self, look, cropped=True, edit=None):
+    def preview(self, look, cropped=True, edit=None, spots=()):
         g = edit.geometry if edit else edits.Geometry(self.crop(look) if cropped else (0, 0, 1, 1))
-        return edits.place(edits.compose(*self.view_layers(look), self.view_alpha(), edit), g)
+        return edits.place(edits.compose(*self.view_layers(look), self.view_alpha(), edit, spots), g)
 
-    def render_full(self, look, dtype=np.uint8, cropped=True, progress=None, edit=None):
+    def render_full(self, look, dtype=np.uint8, cropped=True, progress=None, edit=None, spots=()):
         if self._layers is None:
             a, f, b = subject.upscale_layers(self.full, self.alpha, self.f, self.b)
             self._layers = a, f, b, np.clip(fit(self.focus, self.size), 0, 1)
@@ -88,22 +90,23 @@ class Session:
         h, w = a.shape
         g = edit.geometry if edit else edits.Geometry(self.crop(look) if cropped else (0, 0, 1, 1))
         rows = 0, h
-        plain = not (g.flip or g.quarter or g.angle)
+        plain = not (g.flip or g.quarter or g.angle or spots)  # a flaw may borrow from outside the crop
         if plain:  # skip rows that will be cropped away
             top = round(g.rect[1] * h)
             rows = top, min(top + round(g.rect[3] * h), h)
         tune = edits.Tuner(edit, w, h) if edit and edit.changed else None
         out = looks.render(a, f, b, focus, looks.LOOKS[look], self.stats, dtype, rows, progress, tune)
+        out = edits.heal(out, spots)
         return edits.place(out, edits.Geometry((g.rect[0], 0, g.rect[2], 1)) if plain else g)
 
     def export(self, look, folder, kind="jpg", cropped=True, progress=None):
         name = f"{self.path.stem} - {looks.LOOKS[look].name}.{kind}"
         return self.export_to(look, Path(folder) / name, cropped, progress)
 
-    def export_to(self, look, target, cropped=True, progress=None, edit=None):
+    def export_to(self, look, target, cropped=True, progress=None, edit=None, spots=()):
         target = Path(target)
         dtype = np.uint16 if target.suffix.lower() in {".tif", ".tiff"} else np.uint8
-        return files.save(target, self.render_full(look, dtype, cropped, progress, edit), self.exif)
+        return files.save(target, self.render_full(look, dtype, cropped, progress, edit, spots), self.exif)
 
 
 def edit_file(path, folder, kind="jpg", eye=None, facing=0, cropped=True):

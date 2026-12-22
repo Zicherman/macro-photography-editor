@@ -274,3 +274,101 @@ def grow(rgb, mask, add, remove=None):
     out = cv2.resize(part.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
     inner = cv2.erode(out, _disc(4))                                            # the edge itself is left to refine()
     return (inner | add.astype(np.uint8)).astype(np.uint8)
+
+
+SMALLER = .97   # how close in quality a larger outline must be to win over one inside it
+CENTRE = .5     # how much it matters that the click is near the middle
+
+
+def fit_eye(rgb, x, y, r, alpha=None):
+    """Fit an ellipse to the eye outline near (x, y). r: rough radius / width.
+
+    Returns (x, y, rx, ry, angle): centre and radii as shares (radii of the width), angle of rx in degrees.
+    alpha: given when (x, y) is only a guess; then the search is wider and stays inside the insect.
+    Many ellipses are tried; the winner has an edge along its whole outline. Without one, a circle comes back."""
+    h, w = rgb.shape[:2]
+    plain = float(x), float(y), float(r), float(r), 0.
+    half, rad = 150, 50.                                     # a patch where the rough radius is 50 pixels
+    k = rad / max(r * w, 2)
+    m = np.float32([[1 / k, 0, x * w - half / k], [0, 1 / k, y * h - half / k]])
+    patch = cv2.warpAffine(rgb.astype(np.float32), m, (2 * half, 2 * half), flags=cv2.INTER_AREA | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+    lab = cv2.GaussianBlur(cv2.cvtColor(np.clip(patch, 0, 1), cv2.COLOR_RGB2LAB), (0, 0), 2.2)
+    loose = alpha is not None
+    if loose:
+        body = cv2.warpAffine(alpha.astype(np.float32), m, (2 * half, 2 * half), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        body = cv2.GaussianBlur(body, (0, 0), 3)
+    turns = np.arange(40) * 2 * np.pi / 40
+    cos_t, sin_t = np.cos(turns), np.sin(turns)
+
+    def score(c):
+        """c: rows of (cx, cy, a, b, angle)"""
+        ca, sa = np.cos(c[:, 4:5]), np.sin(c[:, 4:5])
+        ex, ey = c[:, 2:3] * cos_t, c[:, 3:4] * sin_t
+        nx, ny = cos_t / c[:, 2:3], sin_t / c[:, 3:4]
+        n = np.hypot(nx, ny)
+        nx, ny = nx / n, ny / n
+        px, py = c[:, 0:1] + ex * ca - ey * sa, c[:, 1:2] + ex * sa + ey * ca
+        qx, qy = nx * ca - ny * sa, nx * sa + ny * ca
+
+        def look(d):
+            return cv2.remap(lab, (px + qx * d).astype(np.float32), (py + qy * d).astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        step = look(4) - look(-4)                            # colour just outside minus just inside
+        size = np.linalg.norm(step, axis=2)
+        centred = size.mean(1) / peak                        # breaks ties: the middle of a wide edge
+        size = np.minimum(size / strong, 1.4)
+        mean = step.mean(1)                                  # the same change all round is a real outline
+        steady = np.linalg.norm(mean, axis=1) / strong
+        dx, dy = half - c[:, 0], half - c[:, 1]
+        if loose:
+            off = np.hypot(dx, dy) / rad
+        else:                                                # people click near the middle: measure it in the ellipse's own size
+            off = np.hypot((dx * ca[:, 0] + dy * sa[:, 0]) / c[:, 2], (dy * ca[:, 0] - dx * sa[:, 0]) / c[:, 3])
+        area = np.log(np.sqrt(c[:, 2] * c[:, 3]) / rad)
+        oval = np.maximum(c[:, 2:4].max(1) / c[:, 2:4].min(1) - 1.6, 0)
+        out = 0
+        if loose:
+            inner = cv2.remap(body, px.astype(np.float32), py.astype(np.float32), cv2.INTER_LINEAR)
+            rim = cv2.remap(body, (px + qx * 9).astype(np.float32), (py + qy * 9).astype(np.float32), cv2.INTER_LINEAR)
+            out = 1.5 * (1 - inner.mean(1)) + 1.2 * (1 - rim.mean(1))   # the outline of the head is not the outline of the eye
+        return size.mean(1) + .25 * centred + .8 * np.percentile(size, 20, axis=1) + .5 * np.minimum(steady, 1) - (.07 if loose else CENTRE) * off ** 2 - out - .35 * area ** 2 - .5 * oval
+
+    gx, gy = cv2.Sobel(lab, cv2.CV_32F, 1, 0) / 8, cv2.Sobel(lab, cv2.CV_32F, 0, 1) / 8
+    grad = np.sqrt((gx ** 2 + gy ** 2).sum(2))
+    strong = max(float(np.percentile(grad[half - 110:half + 110, half - 110:half + 110], 90)) * 8, 3.)
+    peak = max(float(grad.max()) * 8, 3.)
+    rng = np.random.default_rng(0)
+    n, far = (22000, .9) if loose else (9000, .5)
+    c = np.stack([half + rng.normal(0, far * rad, n), half + rng.normal(0, far * rad, n), rad * np.exp(rng.uniform(-.75, .75, n)),
+                  rad * np.exp(rng.uniform(-.75, .75, n)), rng.uniform(0, np.pi, n)], 1)
+    v = score(c)
+    # keep several different answers, not only the best one
+    found, order = [], np.argsort(-v)
+    for q in c[order[:1500]]:
+        if all(np.hypot(*(q[:2] - o[:2])) > .3 * rad or abs(np.log(q[2] * q[3] / o[2] / o[3])) > .5 for o in found):
+            found.append(q)
+            if len(found) == 14:
+                break
+    c = np.array(found)
+    for spread in (.16, .09, .05, .025, .012):               # look closer and closer round each of them
+        k_ = 220
+        z = rng.normal(0, spread, (len(c), k_, 5))
+        z[:, 0] = 0
+        t = np.repeat(c[:, None], k_, 1)
+        t[..., :2] += z[..., :2] * rad
+        t[..., 2:4] *= np.exp(z[..., 2:4])
+        t[..., 4] += z[..., 4] * 2
+        v = score(t.reshape(-1, 5)).reshape(len(c), k_)
+        c = t[np.arange(len(c)), v.argmax(1)]
+    v = v.max(1)
+    # a patch of colour inside the eye can also have a clear outline: prefer a larger shape that contains it
+    win = int(v.argmax())
+    for i in np.argsort(c[:, 2] * c[:, 3]):
+        if v[i] > SMALLER * v.max() and c[i, 2] * c[i, 3] > 1.3 * c[win, 2] * c[win, 3]:
+            d = c[win, :2] - c[i, :2]
+            ca, sa = np.cos(c[i, 4]), np.sin(c[i, 4])
+            if np.hypot((d[0] * ca + d[1] * sa) / c[i, 2], (d[1] * ca - d[0] * sa) / c[i, 3]) < .7:
+                win = int(i)
+    cx, cy, a, b, turn = c[win]
+    if v.max() < 1.05:
+        return plain
+    return (float((cx / k + m[0, 2]) / w), float((cy / k + m[1, 2]) / h), float(a / k / w), float(b / k / w), float(np.degrees(turn) % 180))

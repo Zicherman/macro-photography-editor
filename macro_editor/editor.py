@@ -5,12 +5,12 @@ import copy
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSlider,
                                QStackedWidget, QVBoxLayout, QWidget)
 
-from . import edits
+from . import edits, subject
 from .looks import LOOKS
 from .widgets import YELLOW, button, icon, pixmap, ring
 
@@ -24,6 +24,8 @@ class Canvas(QWidget):
     """Shows the photo. Wheel zooms; right or middle drag moves. Can paint, pick points, or edit a crop."""
     stroke_done = Signal(object)
     picked = Signal(float, float)
+    eye_moved = Signal()
+    eye_settled = Signal()
     cropped = Signal(object)
 
     def __init__(self):
@@ -31,7 +33,8 @@ class Canvas(QWidget):
         self.pic, self.mode = None, "view"
         self.zoom, self.shift = 1., QPointF(0, 0)
         self.brush, self.erase, self.ink = .03, False, QColor(255, 60, 60, 130)
-        self.points, self.under, self.marks, self.mark_size = [], None, [], 0
+        self.points, self.under = [], None
+        self.eyes, self.eye_at, self.spots = [], 0, []
         self.rect, self.angle, self.ratio, self.shape_size = (0, 0, 1, 1), 0., None, (3, 2)
         self.grab_at, self.pan, self.cursor_at = None, None, None
         self.setMouseTracking(True)
@@ -64,7 +67,7 @@ class Canvas(QWidget):
         if mode != self.mode:
             self.mode, self.points, self.grab_at = mode, [], None
             self.fit()
-            self.setCursor(Qt.CursorShape.CrossCursor if mode in ("paint", "pick") else Qt.CursorShape.ArrowCursor)
+            self.setCursor(Qt.CursorShape.CrossCursor if mode in ("paint", "eye", "spot") else Qt.CursorShape.ArrowCursor)
 
     def show_picture(self, pic):
         self.pic = pic
@@ -84,9 +87,12 @@ class Canvas(QWidget):
             p.drawPixmap(a, self.under, QRectF(self.under.rect()))
         if self.mode == "paint":
             self._ink(p, a)
-        if self.mode == "pick":
-            for x, y in self.marks:
-                ring(p, self.at(x, y), max(self.mark_size * a.width(), 5))
+        if self.mode == "eye":
+            self._eyes(p, a)
+        if self.mode == "spot":
+            for s in self.spots:
+                ring(p, self.at(s.x, s.y), max(s.r * a.width(), 4))
+            self._pen(p, a)
         if self.mode == "crop":
             self._frame(p, a)
 
@@ -105,12 +111,77 @@ class Canvas(QWidget):
                 for q in self.points[1:]:
                     path.lineTo(self.at(*q))
                 p.drawPath(path)
+        self._pen(p, a)
+
+    def _pen(self, p, a):
         if self.cursor_at is not None:
             p.setBrush(Qt.BrushStyle.NoBrush)
             for c, w in ((QColor(0, 0, 0, 160), 3), (QColor(255, 255, 255, 230), 1.2)):
                 p.setPen(QPen(c, w))
                 r = self.brush * a.width() / 2
                 p.drawEllipse(self.cursor_at, r, r)
+
+    def _eye_points(self, e):
+        """Centre, the four ends and the turning knob of an eye, on the screen."""
+        k, t = self.area().width(), np.radians(e.angle)
+        u, v = QPointF(np.cos(t), np.sin(t)), QPointF(-np.sin(t), np.cos(t))
+        c = self.at(e.x, e.y)
+        a, b = max(e.rx * k, 13), max(e.ry * k, 13)          # on a tiny eye the handles stay apart
+        return c, {("rx", 1): c + u * a, ("rx", -1): c - u * a, ("ry", 1): c + v * b, ("ry", -1): c - v * b, ("turn", 1): c + u * (a + 26)}
+
+    def _eyes(self, p, a):
+        for i, e in enumerate(self.eyes):
+            c, ends = self._eye_points(e)
+            p.save()
+            p.translate(c)
+            p.rotate(e.angle)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for color, width in (("#000000", 4), (YELLOW, 2)):
+                p.setPen(QPen(QColor(color), width))
+                p.drawEllipse(QPointF(0, 0), e.rx * a.width(), e.ry * a.width())
+            p.restore()
+            if i == self.eye_at:
+                p.setPen(QPen(QColor(YELLOW), 1.5))
+                p.drawLine(ends["rx", 1], ends["turn", 1])
+                p.setPen(QPen(QColor("#000000"), 1))
+                p.setBrush(QColor(YELLOW))
+                for key, q in ends.items():
+                    if key[0] == "turn":
+                        p.drawEllipse(q, 6, 6)
+                    else:
+                        p.drawRect(QRectF(q.x() - 4.5, q.y() - 4.5, 9, 9))
+
+    def _inside_eye(self, pos, e):
+        d, t = pos - self.at(e.x, e.y), np.radians(e.angle)
+        k = self.area().width()
+        x, y = d.x() * np.cos(t) + d.y() * np.sin(t), d.y() * np.cos(t) - d.x() * np.sin(t)
+        return np.hypot(x / max(e.rx * k, 7), y / max(e.ry * k, 7)) < 1
+
+    def _grab_eye(self, pos):
+        if 0 <= self.eye_at < len(self.eyes):
+            ends = self._eye_points(self.eyes[self.eye_at])[1]
+            key = min(ends, key=lambda n: (ends[n] - pos).manhattanLength())
+            if (ends[key] - pos).manhattanLength() < 14:
+                return key
+        for i, e in enumerate(self.eyes):
+            if self._inside_eye(pos, e):
+                self.eye_at = i
+                return "move", 1
+        return None
+
+    def _drag_eye(self, pos):
+        e, (kind, _side) = self.eyes[self.eye_at], self.grab_at[0]
+        d, k = pos - self.at(e.x, e.y), self.area().width()
+        if kind == "move":
+            x, y = self.share(pos)
+            e.x, e.y = float(np.clip(x - self.grab_at[1][0], 0, 1)), float(np.clip(y - self.grab_at[1][1], 0, 1))
+        elif kind == "turn":
+            e.angle = float(np.degrees(np.arctan2(d.y(), d.x())) % 360)
+        else:
+            t = np.radians(e.angle + (90 if kind == "ry" else 0))
+            along, start = self.grab_at[2]
+            setattr(e, kind, float(np.clip(start + (abs(d.x() * np.cos(t) + d.y() * np.sin(t)) - along) / k, .003, .3)))
+        self.eye_moved.emit()
 
     def _box(self):
         x, y, w, h = self.rect
@@ -163,7 +234,16 @@ class Canvas(QWidget):
         x, y = self.share(e.position())
         if self.mode == "paint":
             self.points = [(x, y)]
-        elif self.mode == "pick" and 0 <= x <= 1 and 0 <= y <= 1:
+        elif self.mode == "eye":
+            key = self._grab_eye(e.position())
+            if key:
+                eye = self.eyes[self.eye_at]
+                t = np.radians(eye.angle + (90 if key[0] == "ry" else 0))
+                along = abs((e.position() - self.at(eye.x, eye.y)).x() * np.cos(t) + (e.position() - self.at(eye.x, eye.y)).y() * np.sin(t))
+                self.grab_at = key, (x - eye.x, y - eye.y), (along, getattr(eye, key[0], 0))
+            elif 0 <= x <= 1 and 0 <= y <= 1:
+                self.picked.emit(x, y)
+        elif self.mode == "spot" and 0 <= x <= 1 and 0 <= y <= 1:
             self.picked.emit(x, y)
         elif self.mode == "crop":
             b = self._box()
@@ -187,6 +267,8 @@ class Canvas(QWidget):
             q = self.share(e.position())
             if np.hypot(q[0] - self.points[-1][0], q[1] - self.points[-1][1]) > .002:
                 self.points.append(q)
+        elif self.mode == "eye" and self.grab_at:
+            self._drag_eye(e.position())
         elif self.mode == "crop" and self.grab_at:
             self.drag(*self.share(e.position()))
         elif self.mode == "crop":
@@ -196,7 +278,7 @@ class Canvas(QWidget):
             self.setCursor(Qt.CursorShape.SizeAllCursor if near is None and b.contains(e.position()) else
                            Qt.CursorShape.ArrowCursor if near is None else
                            shapes.get(near[0] * near[1], Qt.CursorShape.SizeHorCursor if near[0] else Qt.CursorShape.SizeVerCursor))
-        if self.mode in ("paint", "crop") or self.pan is not None:
+        if self.mode in ("paint", "crop", "eye", "spot") or self.pan is not None:
             self.update()
 
     def mouseReleaseEvent(self, e):
@@ -206,7 +288,7 @@ class Canvas(QWidget):
             self.stroke_done.emit(edits.Stroke(points, self.brush, self.erase))
         if self.grab_at:
             self.grab_at = None
-            self.cropped.emit(self.rect)
+            self.eye_settled.emit() if self.mode == "eye" else self.cropped.emit(self.rect)
         self.update()
 
     def leaveEvent(self, _):
@@ -258,9 +340,9 @@ class _Done(QObject):
 
 
 class _Compose(QRunnable):
-    def __init__(self, number, layers, edit):
+    def __init__(self, number, layers, edit, spots):
         super().__init__()
-        self.args, self.number, self.done = (*layers, edit), number, _Done()
+        self.args, self.number, self.done = (*layers, edit, spots), number, _Done()
         self.setAutoDelete(False)
 
     def run(self):
@@ -357,6 +439,7 @@ class Editor(QWidget):
     leave = Signal()
     save = Signal()
     changed = Signal()           # the edit differs from before
+    spots_changed = Signal()
     fix_wanted = Signal(object)  # new list of strokes for the insect's outline
 
     def __init__(self):
@@ -386,17 +469,18 @@ class Editor(QWidget):
         col.setSpacing(10)
         col.addWidget(button("חזרה לארבע הגרסאות", "back", act=self.leave.emit))
         tabs = QHBoxLayout()
-        tabs.setSpacing(6)
+        tabs.setSpacing(4)
         self.tabs = QButtonGroup(self)
-        for i, (text, shape) in enumerate((("צבע", "sun"), ("חיתוך", "crop"), ("סימון", "brush"))):
+        for i, (text, shape) in enumerate((("צבע", "sun"), ("חיתוך", "crop"), ("סימון", "brush"), ("ניקוי", "dust"))):
             b = button(text, shape, check=True)
-            b.setStyleSheet("padding: 8px 6px;")
+            b.setStyleSheet("padding: 8px 2px; font-size: 14px;")
+            b.setIconSize(QSize(16, 16))
             self.tabs.addButton(b, i)
             tabs.addWidget(b)
         self.tabs.idClicked.connect(self.open_tab)
         col.addLayout(tabs)
         self.pages = QStackedWidget()
-        for page in (self._color(), self._crop(), self._outline(), self._paint()):
+        for page in (self._color(), self._crop(), self._outline(), self._dust(), self._paint()):
             scroll = QScrollArea()
             scroll.setWidget(page)
             scroll.setWidgetResizable(True)
@@ -427,7 +511,9 @@ class Editor(QWidget):
         self.canvas = Canvas()
         self.fit_button.clicked.connect(self.canvas.fit)
         self.canvas.stroke_done.connect(self.add_stroke)
-        self.canvas.picked.connect(self.pick_eye)
+        self.canvas.picked.connect(self.pick)
+        self.canvas.eye_moved.connect(self.eye_dragged)
+        self.canvas.eye_settled.connect(self.commit)
         self.canvas.cropped.connect(self.set_rect)
         self.status = QLabel()
         self.status.setObjectName("quiet")
@@ -462,8 +548,9 @@ class Editor(QWidget):
         self.eye_size = Labeled("גודל העין", 5, 120)
         self.eye_size.moved.connect(self.set_eye_size)
         self.eye_size.settled.connect(self.commit)
-        eye.addWidget(self.eye_pick)
-        eye.addWidget(self.eye_size)
+        self.eye_drop = button("הסרת העין שנבחרה", "delete", act=self.drop_eye)
+        for x in (self.eye_pick, self.eye_size, self.eye_drop):
+            eye.addWidget(x)
         box.addWidget(self.eye_row)
         self.repaint_button = button("המשך ציור האזור", "brush", act=lambda: self.start_paint(self.selected))
         box.addWidget(self.repaint_button)
@@ -534,6 +621,26 @@ class Editor(QWidget):
         box.addStretch()
         return page
 
+    def _dust(self):
+        page, box = self._page()
+        note = QLabel("לוחצים על נקודת אבק או כתם קטן, והוא מתכסה במה שלידו. לחיצה על עיגול קיים מבטלת אותו.")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        self.spot_size = Labeled("גודל", 2, 60)
+        self.spot_size.set(10)
+        self.spot_size.moved.connect(lambda _v: self.refresh_canvas())
+        box.addWidget(self.spot_size)
+        self.spot_undo = button("ביטול הנקודה האחרונה", "undo", act=lambda: self.set_spots(self.shot.spots[:-1]))
+        self.spot_clear = button("הסרת כל התיקונים", "reset", act=lambda: self.set_spots([]))
+        box.addWidget(self.spot_undo)
+        box.addWidget(self.spot_clear)
+        more = QLabel("העיגול צריך להיות קצת יותר גדול מהכתם. הניקוי חל על כל ארבע הגרסאות.")
+        more.setObjectName("quiet")
+        more.setWordWrap(True)
+        box.addWidget(more)
+        box.addStretch()
+        return page
+
     def _paint(self):
         page, box = self._page()
         self.paint_title = QLabel("סימון אזור חדש")
@@ -577,7 +684,7 @@ class Editor(QWidget):
             self.past, self.future = [], []
         self.shot, self.look, self.edit = shot, look, edit
         self.saved = copy.deepcopy(edit)
-        self.title.setText(f"{LOOKS[look].name} · \u2068{shot.path.name}\u2069")
+        self.title.setText(f"{LOOKS[look].name} · \u2068{shot.path.stem}\u2069")
         self.load_layers()
 
     def load_layers(self):
@@ -586,7 +693,7 @@ class Editor(QWidget):
         k = min(1, LIVE_WIDTH / s.alpha.shape[1])
         size = round(s.alpha.shape[1] * k), round(s.alpha.shape[0] * k)
         self.small = tuple(cv2.resize(x, size, interpolation=cv2.INTER_AREA) for x in self.live)
-        self.full = edits.compose(*self.small, self.edit)
+        self.full = edits.compose(*self.small, self.edit, self.shot.spots)
         self.canvas.fit()
         self.refresh()
         self.render()
@@ -621,6 +728,9 @@ class Editor(QWidget):
             self.undo_stroke()
         elif self.tab == 2:
             self.undo_fix()
+        elif self.tab == 3:
+            if self.shot.spots:
+                self.set_spots(self.shot.spots[:-1])
         else:
             self.commit()
             self._restore(self.past, self.future)
@@ -665,26 +775,63 @@ class Editor(QWidget):
         self.refresh()
         self.render()
 
+    def pick(self, x, y):
+        self.pick_spot(x, y) if self.tab == 3 else self.pick_eye(x, y)
+
     def pick_eye(self, x, y):
-        eyes, r = self.edit.eyes, self.edit.eye_size
-        shape = self.live[2].shape
-        if not self.edit.eyes_sure:       # the first click replaces the guess
-            eyes = []
+        eyes = self.edit.eyes
+        like = eyes[self.canvas.eye_at] if self.edit.eyes_sure and 0 <= self.canvas.eye_at < len(eyes) else None
+        r = (like.rx + like.ry) / 2 if like else self.shot.eye_rough   # a second eye is usually like the first
+        new = edits.Eye(*subject.fit_eye(self.shot.original / np.float32(255), x, y, r))
+        self.edit.eyes = eyes + [new] if self.edit.eyes_sure else [new]   # the first click replaces the guess
         self.edit.eyes_sure = True
-        hit = next((e for e in eyes if np.hypot(e[0] - x, (e[1] - y) * shape[0] / shape[1]) < r), None)
-        self.edit.eyes = [e for e in eyes if e is not hit] if hit else eyes + [(x, y)]
+        self.canvas.eye_at = len(self.edit.eyes) - 1
         self.commit()
+        self.refresh()
+        self.show_eye_hint(True)
+        self.render()
+
+    def eye_dragged(self):
+        self.edit.eyes_sure = True
+        e = self.edit.eyes[self.canvas.eye_at]
+        self.eye_size.set((e.rx + e.ry) * 500)
+        self.render()
+
+    def drop_eye(self):
+        i = self.canvas.eye_at
+        self.edit.eyes = [e for n, e in enumerate(self.edit.eyes) if n != i]
+        self.edit.eyes_sure, self.canvas.eye_at = True, max(len(self.edit.eyes) - 1, 0)
+        self.commit()
+        self.refresh()
+        self.render()
+
+    def pick_spot(self, x, y):
+        spots, (h, w) = self.shot.spots, self.small[2].shape
+        hit = [s for s in spots if np.hypot(s.x - x, (s.y - y) * h / w) < s.r]
+        if hit:
+            self.set_spots([s for s in spots if s is not hit[-1]])
+        else:
+            self.set_spots(spots + [edits.make_spot(self.shot.original, x, y, self.spot_size.slider.value() / 1000, spots)])
+
+    def set_spots(self, spots):
+        self.shot.spots = list(spots)
+        self.spots_changed.emit()
+        self.refresh_buttons()
         self.refresh_canvas()
         self.render()
 
     def show_eye_hint(self, on):
         if not self.busy:
-            self.status.setText("" if not on else "לוחצים על העין בתמונה. אפשר לסמן יותר מעין אחת, ולחיצה על עיגול מסירה אותו."
-                                if self.edit.eyes_sure else "העיגול הוא ניחוש. אם הוא לא על העין, לוחצים עליה.")
+            self.status.setText("" if not on else "גוררים את האליפסה או את הנקודות שלה כדי להתאים. לחיצה במקום אחר מוסיפה עין."
+                                if self.edit.eyes_sure else "זה ניחוש. אם הוא לא על העין, לוחצים עליה.")
         self.refresh_canvas()
 
     def set_eye_size(self, v):
-        self.edit.eye_size = v / 1000
+        if not 0 <= self.canvas.eye_at < len(self.edit.eyes):
+            return
+        e = self.edit.eyes[self.canvas.eye_at]
+        k = v / 500 / max(e.rx + e.ry, 1e-4)
+        e.rx, e.ry = e.rx * k, e.ry * k
         self.refresh_canvas()
         self.render()
 
@@ -819,7 +966,7 @@ class Editor(QWidget):
             self.stale = True
             return
         self.number += 1
-        job = _Compose(self.number, self.small, copy.deepcopy(self.edit))
+        job = _Compose(self.number, self.small, copy.deepcopy(self.edit), list(self.shot.spots))
         self.running, self.stale = job, False
         job.done.ready.connect(self._rendered)
         self.pool.start(job)
@@ -835,7 +982,7 @@ class Editor(QWidget):
     def refresh(self):
         if self.edit is None:
             return
-        self.pages.setCurrentIndex(3 if self.painting else self.tab)
+        self.pages.setCurrentIndex(4 if self.painting else self.tab)
         self.tabs.button(self.tab).setChecked(True)
         for b in self.tabs.buttons():
             b.setEnabled(not self.painting)
@@ -844,7 +991,11 @@ class Editor(QWidget):
         for key, s in self.sliders.items():
             s.set(area.values[key])
         self.eye_row.setVisible(self.selected == "eye")
-        self.eye_size.set(self.edit.eye_size * 1000)
+        i = self.canvas.eye_at = min(self.canvas.eye_at, max(len(self.edit.eyes) - 1, 0))
+        if self.edit.eyes:
+            self.eye_size.set((self.edit.eyes[i].rx + self.edit.eyes[i].ry) * 500)
+        self.eye_size.setEnabled(bool(self.edit.eyes))
+        self.eye_drop.setEnabled(bool(self.edit.eyes))
         self.repaint_button.setVisible(area.manual)
         g = self.edit.geometry
         self.angle.set(g.angle * 10)
@@ -854,13 +1005,15 @@ class Editor(QWidget):
         self.refresh_canvas()
 
     def refresh_history(self):
-        self.undo_button.setEnabled(bool(self.past) or bool(self.painting) or self.tab == 2)
-        self.redo_button.setEnabled(bool(self.future) and not self.painting and self.tab != 2)
+        self.undo_button.setEnabled(bool(self.past) or bool(self.painting) or self.tab in (2, 3))
+        self.redo_button.setEnabled(bool(self.future) and not self.painting and self.tab < 2)
 
     def refresh_buttons(self):
         self.save_button.setEnabled(not self.painting and not self.busy)
         self.pen_done.setEnabled(bool(self.painting and self.painting.strokes))
         self.pen_undo.setEnabled(bool(self.painting and self.painting.strokes))
+        for b in (self.spot_undo, self.spot_clear):
+            b.setEnabled(bool(self.shot and self.shot.spots))
         self.fix_undo.setEnabled(bool(self.fix_strokes) and not self.busy)
         self.fix_apply.setEnabled(bool(self.shot) and self.fix_strokes != self.shot.fix and not self.busy)
         self.fix_reset.setEnabled(bool(self.shot and self.shot.fix or self.fix_strokes) and not self.busy)
@@ -905,13 +1058,17 @@ class Editor(QWidget):
                 add = edits.paint(new, size)
                 off = edits.paint([edits.Stroke(s.points, s.size, not s.erase) for s in new], size)
                 c.under = self._tint(np.maximum(m * (1 - off), add))
+        elif self.tab == 3:
+            c.set_mode("spot")
+            c.spots, c.brush = self.shot.spots, self.spot_size.slider.value() / 500
+            c.show_picture(pixmap(source))
         elif self.tab == 1:
             c.set_mode("crop")
             c.rect, c.angle, c.shape_size, c.ratio = g.rect, g.angle, self.turned(), self.ratio_value()
             c.show_picture(pixmap(edits.straighten(source, g)))
         elif self.selected == "eye" and self.eye_pick.isChecked():
-            c.set_mode("pick")
-            c.marks, c.mark_size = self.edit.eyes, self.edit.eye_size
+            c.set_mode("eye")
+            c.eyes = self.edit.eyes
             c.show_picture(pixmap(source))
         else:
             c.set_mode("view")
