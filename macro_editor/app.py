@@ -2,19 +2,19 @@
 from __future__ import annotations
 
 import sys
-import traceback
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSettings, QSize, Qt, QThreadPool, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-                               QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+                               QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
                                QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
-from . import files, subject
+from . import files
+from .engine import Engine, open_log
 from .looks import LOOKS, crop_box
-from .session import Session, cut
+from .tools import cut
 
 ASSETS = Path(__file__).parent / "assets"
 YELLOW = "#f0c93a"
@@ -66,29 +66,19 @@ def list_icon(pic) -> QIcon:
 
 
 class Signals(QObject):
-    step = Signal(object, str, object)
     done = Signal(object, object)
-    failed = Signal(object, str)
 
 
-class Job(QRunnable):
-    """Runs work(report) off the window's thread; every signal carries the job's key."""
+class Thumb(QRunnable):
+    """Reads one small list picture off the window's thread."""
 
-    def __init__(self, key, work):
+    def __init__(self, shot):
         super().__init__()
-        self.key, self.work, self.signals = key, work, Signals()
+        self.shot, self.signals = shot, Signals()
         self.setAutoDelete(False)
 
     def run(self):
-        try:
-            result = self.work(lambda name, value=None: self.signals.step.emit(self.key, name, value))
-        except MemoryError:
-            self.signals.failed.emit(self.key, "אין מספיק זיכרון פנוי. כדאי לסגור תוכנות אחרות ולנסות שוב.")
-        except Exception as e:
-            traceback.print_exc()
-            self.signals.failed.emit(self.key, str(e) or type(e).__name__)
-        else:
-            self.signals.done.emit(self.key, result)
+        self.signals.done.emit(self.shot, files.thumbnail(self.shot.path))
 
 
 class Photo(QWidget):
@@ -99,12 +89,13 @@ class Photo(QWidget):
     def __init__(self, name="", parent=None):
         super().__init__(parent)
         self.pic, self.mark = None, None
+        self.scaled = None
         self.setAccessibleName(name)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumSize(120, 80)
 
     def show_picture(self, pic):
-        self.pic = pic
+        self.pic, self.scaled = pic, None
         self.update()
 
     def area(self) -> QRectF:
@@ -120,8 +111,10 @@ class Photo(QWidget):
         if self.pic is None:
             return
         area, ratio = self.area(), self.devicePixelRatioF()
-        small = self.pic.scaled(area.size().toSize() * ratio, Qt.AspectRatioMode.IgnoreAspectRatio,
-                                Qt.TransformationMode.SmoothTransformation)
+        size = area.size().toSize() * ratio
+        if self.scaled is None or self.scaled.size() != size:
+            self.scaled = self.pic.scaled(size, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        small = self.scaled
         p.drawPixmap(area, small, QRectF(small.rect()))
         if self.mark:
             at = QPointF(area.x() + self.mark[0] * area.width(), area.y() + self.mark[1] * area.height())
@@ -215,15 +208,17 @@ class Window(QMainWindow):
         self.setWindowTitle("עורך מאקרו")
         self.setWindowIcon(QIcon(str(ASSETS / "icon.ico")))
         self.setAcceptDrops(True)
-        self.resize(1360, 860)
+        room = self.screen().availableGeometry()
+        self.resize(min(1360, room.width() - 40), min(860, room.height() - 60))
         self.settings = QSettings("MacroEditor", "MacroEditor")
-        self.pool = QThreadPool()
-        self.pool.setMaxThreadCount(1)  # one photo at a time keeps memory in check
-        self.quick = QThreadPool()      # small list pictures, beside the heavy work
+        self.engine = Engine(self)
+        self.engine.message.connect(self.on_message)
+        self.working = None             # (task number, "analyse" or "save", shot)
+        self.waiting_save = None
+        self.quick = QThreadPool()      # small list pictures
         self.quick.setMaxThreadCount(1)
-        self.jobs = set()
+        self.thumbs = set()
         self.shots: list[Shot] = []
-        self.session = None             # the photo whose full-size data is in memory; used by jobs only
         self.saving = False
         self.pages = QStackedWidget()
         self.pages.addWidget(self._welcome())
@@ -272,8 +267,18 @@ class Window(QMainWindow):
         side = QFrame()
         side.setObjectName("side")
         side.setFixedWidth(300)
-        box = QVBoxLayout(side)
-        box.setContentsMargins(18, 18, 18, 18)
+        outer = QVBoxLayout(side)
+        outer.setContentsMargins(0, 0, 0, 14)
+        outer.setSpacing(6)
+        inside = QWidget()
+        scroll = QScrollArea()
+        scroll.setWidget(inside)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: #262626; }")
+        box = QVBoxLayout(inside)
+        box.setContentsMargins(18, 14, 18, 4)
         box.setSpacing(8)
         self.list = QListWidget()
         self.list.setViewMode(QListWidget.ViewMode.IconMode)
@@ -281,16 +286,17 @@ class Window(QMainWindow):
         self.list.setGridSize(QSize(122, 84))
         self.list.setMovement(QListWidget.Movement.Static)
         self.list.setResizeMode(QListWidget.ResizeMode.Adjust)
-        self.list.setMinimumHeight(96)
+        self.list.setFixedHeight(92)
         self.list.setAccessibleName("התמונות שלי")
         self.list.currentRowChanged.connect(self.choose_shot)
         add = QPushButton("הוספת תמונות")
         add.clicked.connect(self.pick_files)
         self.original = Photo("המקור")
         self.original.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.original.setFixedHeight(176)
+        self.original.setMinimumHeight(120)
+        self.original.setMaximumHeight(176)
         self.original.clicked.connect(self.move_eye)
-        hint = QLabel("העיגול מסמן את העין. אם הוא לא במקום, לחיצה על העין מזיזה אותו.")
+        hint = QLabel("העיגול לא על העין? לוחצים עליה.")
         hint.setObjectName("quiet")
         hint.setWordWrap(True)
         faces = QHBoxLayout()
@@ -311,7 +317,7 @@ class Window(QMainWindow):
         self.save_button.setObjectName("main")
         self.save_button.clicked.connect(self.save)
         box.addWidget(self._head("התמונות שלי"))
-        box.addWidget(self.list, 1)
+        box.addWidget(self.list)
         box.addWidget(add)
         box.addSpacing(8)
         box.addWidget(self._head("המקור"))
@@ -319,10 +325,13 @@ class Window(QMainWindow):
         box.addWidget(hint)
         box.addWidget(self._head("לאן החרק מסתכל?"))
         box.addLayout(faces)
-        box.addSpacing(8)
-        box.addWidget(self.look_name)
-        box.addWidget(self.look_text)
-        box.addWidget(self.save_button)
+        box.addStretch()
+        bottom = QVBoxLayout()
+        bottom.setContentsMargins(18, 0, 18, 0)
+        for x in (self.look_name, self.look_text, self.save_button):
+            bottom.addWidget(x)
+        outer.addWidget(scroll, 1)
+        outer.addLayout(bottom)
 
         main = QWidget()
         col = QVBoxLayout(main)
@@ -407,44 +416,51 @@ class Window(QMainWindow):
             blank.fill(QColor("#3a3a3a"))
             item.setIcon(list_icon(blank))
             self.list.addItem(item)
-            self.start(self.shots[-1], lambda _r, p=p: files.thumbnail(p), lambda *_: None, self.on_thumb, lambda *_: None, self.quick)
+            job = Thumb(self.shots[-1])
+            self.thumbs.add(job)
+            job.signals.done.connect(self.on_thumb)
+            job.signals.done.connect(lambda *_, job=job: self.thumbs.discard(job))
+            self.quick.start(job)
+        self.list.setFixedHeight(92 if len(self.shots) <= 2 else 176)
         self.pages.setCurrentIndex(1)
         self.list.setCurrentRow(first)
 
     # ---- background work
 
-    def start(self, key, work, step, done, failed, pool=None):
-        job = Job(key, work)
-        self.jobs.add(job)
-        job.signals.step.connect(step)
-        job.signals.done.connect(done)
-        job.signals.failed.connect(failed)
-        job.signals.done.connect(lambda *_: self.jobs.discard(job))
-        job.signals.failed.connect(lambda *_: self.jobs.discard(job))
-        (pool or self.pool).start(job)
-
-    def _open(self, shot, report=lambda *a: None):
-        """In a job: bring the photo's full data into memory."""
-        if self.session is None or self.session.path != shot.path:
-            self.session = None  # free the previous photo first
-            self.session = Session(shot.path, lambda name, s: report(name, s.small if name == "opened" else None))
-        return self.session
-
-    def analyse(self, shot):
-        if shot.busy or len(shot.views) == len(LOOKS):
+    def next_task(self):
+        """Give the engine its next task: a save first, otherwise the chosen photo."""
+        if self.working:
             return
-        shot.busy, shot.error, shot.stage = True, None, ""
+        shot = self.shot()
+        if self.waiting_save:
+            saved, args = self.waiting_save
+            self.waiting_save = None
+            self.working = (self.engine.send("save", path=saved.path, **args), "save", saved)
+        elif shot and not shot.error and len(shot.views) < len(LOOKS):
+            shot.busy, shot.stage = True, ""
+            self.working = (self.engine.send("analyse", path=shot.path), "analyse", shot)
 
-        def work(report):
-            if shot is not self.shot():  # the user has moved on; it will run when chosen again
-                return None
-            s = self._open(shot, report)
-            report("eye", (s.eye, s.found_insect, s.stats.box))
-            for look in LOOKS:
-                report("view", (look, s.preview(look, cropped=False)))
-            return True
-
-        self.start(shot, work, self.on_step, self.on_ready, self.on_failed)
+    def on_message(self, kind, task, a, b):
+        if not self.working or self.working[0] != task:
+            return
+        _, job, shot = self.working
+        if kind == "step":
+            if job == "save":
+                if a == "save":
+                    self.bar.setValue(b)
+            else:
+                self.on_step(shot, a, b)
+            return
+        self.working = None
+        if job == "save":
+            self.on_saved(a) if kind == "done" else self.on_save_failed(a)
+        else:
+            shot.busy = False
+            if kind == "failed":
+                shot.error = a
+        self.next_task()
+        if job != "save" or (self.shot() and self.shot().busy):
+            self.refresh()
 
     def on_thumb(self, shot, rgb):
         if rgb is not None:
@@ -460,19 +476,10 @@ class Window(QMainWindow):
             shot.views[value[0]] = value[1]
         shot.stage = name
         if shot is self.shot():
-            self.refresh()
-
-    def on_ready(self, shot, result):
-        shot.busy = False
-        if shot is self.shot():
-            if result is None:
-                self.analyse(shot)
-            self.refresh()
-
-    def on_failed(self, shot, text):
-        shot.busy, shot.error = False, text
-        if shot is self.shot():
-            self.refresh()
+            if name in ("opened", "eye", "view"):
+                self.refresh()
+            else:
+                self.show_progress()
 
     # ---- choosing
 
@@ -483,7 +490,9 @@ class Window(QMainWindow):
     def choose_shot(self, _row):
         shot = self.shot()
         if shot:
-            self.analyse(shot)
+            if shot.error:  # choosing it again is another try
+                shot.error = None
+            self.next_task()
             self.refresh()
 
     def choose_look(self, look):
@@ -534,10 +543,15 @@ class Window(QMainWindow):
             text = "לא מצאתי חרק בתמונה, ולכן כל התמונה נערכה כרקע."
         self.note.setText(text or "")
         self.note.setVisible(bool(text))
-        if self.saving:
+        self.show_progress()
+
+    def show_progress(self):
+        shot = self.shot()
+        if self.saving or not shot:
             return
-        self.bar.setVisible(shot.busy)
-        if shot.busy:
+        waiting = not shot.error and len(shot.views) < len(LOOKS)
+        self.bar.setVisible(waiting)
+        if waiting:
             stage = shot.stage
             words = {"": "פותח את התמונה", "opened": "מחפש את החרק", "found": "מנקה את הקצוות", "eye": "מכין ארבע גרסאות", "view": "מכין ארבע גרסאות"}
             if stage.startswith("download"):
@@ -568,7 +582,6 @@ class Window(QMainWindow):
             self.save_as(shot, target)
 
     def save_as(self, shot, target):
-        look, eye, facing = shot.look, shot.eye, shot.facing
         self.saving = True
         self.save_button.setEnabled(False)
         self.status.setText(f"שומר את {target.name} בגודל מלא")
@@ -576,41 +589,34 @@ class Window(QMainWindow):
         self.bar.setValue(0)
         self.bar.show()
 
-        def work(report):
-            s = self._open(shot)
-            s.eye, s.facing = eye, facing
-            return s.export_to(look, target, progress=lambda share: report("save", int(share * 100)))
+        self.waiting_save = shot, {"look": shot.look, "eye": shot.eye, "facing": shot.facing, "target": target}
+        self.next_task()
 
-        self.start(shot, work, lambda _s, _n, v: self.bar.setValue(v), self.on_saved, self.on_save_failed)
-
-    def on_saved(self, _shot, path):
+    def on_saved(self, path):
         self.saving = False
         self.refresh()
         if not (self.shot() and self.shot().busy):
             url = QUrl.fromLocalFile(str(path.parent)).toString()
             self.status.setText(f'נשמר: {path.name} · <a style="color:{YELLOW}" href="{url}">פתיחת התיקייה</a>')
 
-    def on_save_failed(self, _shot, text):
+    def on_save_failed(self, text):
         self.saving = False
         self.refresh()
         QMessageBox.warning(self, "השמירה נכשלה", text)
 
     def closeEvent(self, e):
-        if self.saving and QMessageBox.question(self, "עורך מאקרו", "עדיין שומר תמונה. לסיים את השמירה ואז לצאת?") != QMessageBox.StandardButton.Yes:
+        if self.saving and QMessageBox.question(self, "עורך מאקרו", "עדיין שומר תמונה. לצאת בכל זאת?") != QMessageBox.StandardButton.Yes:
             e.ignore()
             return
         self.hide()
         self.quick.clear()
-        self.pool.clear()
-        self.pool.waitForDone()
+        self.quick.waitForDone()
+        self.engine.stop()
         e.accept()
 
 
 def main():
-    if sys.stderr is None:  # started without a console: keep errors in a file instead
-        log = subject.model_path().parent / "log.txt"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        sys.stdout = sys.stderr = open(log, "w", encoding="utf-8", buffering=1)
+    open_log("log.txt")
     if sys.platform == "win32":
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MacroEditor.App")  # our icon in the taskbar

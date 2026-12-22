@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from . import files, looks, subject
-from .tools import fit
+from .tools import cut, fit
 
 WORK_WIDTH = 1800
 
@@ -65,12 +65,6 @@ class Session:
         target = Path(target)
         dtype = np.uint16 if target.suffix.lower() in {".tif", ".tiff"} else np.uint8
         return files.save(target, self.render_full(look, dtype, cropped, progress), self.exif)
-
-
-def cut(x, box):
-    h, w = x.shape[:2]
-    l, t = round(box[0] * w), round(box[1] * h)
-    return x[t:t + round(box[3] * h), l:l + round(box[2] * w)]
 
 
 def edit_file(path, folder, kind="jpg", eye=None, facing=0, cropped=True):

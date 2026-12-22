@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import urllib.request
 from pathlib import Path
 
@@ -32,7 +33,16 @@ def _load_model(progress=None):
         if not path.exists() or path.stat().st_size != MODEL_BYTES:
             path.parent.mkdir(parents=True, exist_ok=True)
             part = path.with_suffix(".part")
-            hook = (lambda n, size, total: progress(min(n * size / MODEL_BYTES, 1))) if progress else None
+            shown = -1
+
+            def hook(blocks, size, _total):
+                nonlocal shown
+                percent = min(blocks * size * 100 // MODEL_BYTES, 100)
+                if progress and percent != shown:  # there are thousands of blocks: speak once per percent
+                    shown = percent
+                    progress(percent / 100)
+
+            socket.setdefaulttimeout(30)
             try:
                 urllib.request.urlretrieve(MODEL_URL, part, hook)
             except OSError as e:

@@ -34,3 +34,9 @@ def fit(x, size, area=True):
         return x
     shrink = x.shape[1] > size[0]
     return cv2.resize(x, tuple(size), interpolation=cv2.INTER_AREA if shrink and area else cv2.INTER_CUBIC)
+
+
+def cut(x, box):
+    h, w = x.shape[:2]
+    l, t = round(box[0] * w), round(box[1] * h)
+    return x[t:t + round(box[3] * h), l:l + round(box[2] * w)]

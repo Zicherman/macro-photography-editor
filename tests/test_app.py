@@ -12,17 +12,35 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
 from macro_editor import app as gui
-from macro_editor import files, subject
+from macro_editor import engine, files, subject
+
+
+def oval(rgb, progress=None):
+    m = np.zeros(rgb.shape[:2], np.float32)
+    h, w = m.shape
+    cv2.ellipse(m, (w // 2, h // 2), (w // 6, h // 4), 0, 0, 360, 1, -1)
+    return cv2.GaussianBlur(m, (0, 0), 3)
+
+
+def test_worker(pipe):
+    subject.detect = oval
+    if os.environ.get("TEST_FLOOD"):
+        def flood(rgb, progress):
+            for i in range(3000):
+                progress(i / 3000)
+            return oval(rgb)
+        subject.detect = flood
+    if os.environ.get("TEST_CRASH"):
+        subject.detect = lambda *a: os._exit(1)
+    engine.worker(pipe)
+
+
+test_worker.__test__ = False
 
 
 @pytest.fixture
 def window(monkeypatch, tmp_path):
-    def detect(rgb, progress=None):
-        m = np.zeros(rgb.shape[:2], np.float32)
-        h, w = m.shape
-        cv2.ellipse(m, (w // 2, h // 2), (w // 6, h // 4), 0, 0, 360, 1, -1)
-        return cv2.GaussianBlur(m, (0, 0), 3)
-    monkeypatch.setattr(subject, "detect", detect)
+    monkeypatch.setattr(engine.Engine, "target", staticmethod(test_worker))
     QSettings.setPath(QSettings.Format.NativeFormat, QSettings.Scope.UserScope, str(tmp_path / "settings"))
     q = QApplication.instance() or QApplication([])
     w = gui.Window()
@@ -84,3 +102,33 @@ def test_raw_and_jpeg_pair_count_once(tmp_path):
     for n in ("IMG_1.CR3", "IMG_1.JPG", "IMG_2.JPG", "notes.txt"):
         (tmp_path / n).write_bytes(b"x")
     assert [p.name for p in files.collect([tmp_path])] == ["IMG_1.CR3", "IMG_2.JPG"]
+
+
+def longest_pause(window, ready):
+    last, worst = [time.time()], [0]
+
+    def check():
+        now = time.time()
+        worst[0] = max(worst[0], now - last[0])
+        last[0] = now
+        return ready()
+    window.wait(check)
+    return worst[0]
+
+
+def test_window_stays_responsive_during_a_flood_of_progress(window, tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_FLOOD", "1")
+    window.add([shot(tmp_path / "a.jpg", 3000, 2000)])
+    s = window.shot()
+    assert longest_pause(window, lambda: len(s.views) == 4 and not s.busy) < .4
+
+
+def test_engine_crash_is_reported_and_the_next_try_works(window, tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_CRASH", "1")
+    window.add([shot(tmp_path / "a.jpg"), shot(tmp_path / "b.jpg")])
+    window.wait(lambda: window.shots[0].error)
+    monkeypatch.delenv("TEST_CRASH")
+    window.list.setCurrentRow(1)
+    window.wait(lambda: len(window.shots[1].views) == 4)
+    window.list.setCurrentRow(0)
+    window.wait(lambda: len(window.shots[0].views) == 4)
