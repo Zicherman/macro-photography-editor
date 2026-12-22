@@ -1,23 +1,24 @@
 """The desktop window: drop photos, choose one of four versions, save."""
 from __future__ import annotations
 
+import copy
 import sys
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSettings, QSize, Qt, QThreadPool, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-                               QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+from PySide6.QtCore import QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPixmap
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+                               QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QProgressBar, QScrollArea,
                                QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
-from . import files
+from . import edits, files
+from .editor import Editor
 from .engine import Engine, open_log
 from .looks import LOOKS, crop_box
-from .tools import cut
+from .widgets import DARK, YELLOW, Card, Photo, button, icon, list_icon, pixmap
 
 ASSETS = Path(__file__).parent / "assets"
-YELLOW = "#f0c93a"
 ABOUT = {
     "natural": "קרוב למקור. החרק קצת יותר בהיר וחד, הרקע כמעט לא משתנה.",
     "drama": "הרקע כהה ורגוע יותר, אבל לא שחור לגמרי. החרק נשאר מואר.",
@@ -35,34 +36,29 @@ QWidget {{ color: #ededed; font-size: 15px; }}
 QPushButton {{ background: transparent; border: 1px solid #5c5c5c; border-radius: 6px; padding: 9px 14px; }}
 QPushButton:hover {{ background: #383838; }}
 QPushButton:focus {{ border: 1px solid #ffffff; }}
+QPushButton:pressed {{ background: #6a5a1c; border-color: {YELLOW}; }}
 QPushButton:disabled {{ color: #8a8a8a; border-color: #444444; }}
 QPushButton:checked {{ background: {YELLOW}; color: #1c1c1c; border-color: {YELLOW}; }}
 QPushButton#main {{ background: {YELLOW}; color: #1c1c1c; border-color: {YELLOW}; font-size: 16px; font-weight: 600; }}
 QPushButton#main:hover {{ background: #ffdc5a; }}
+QPushButton#main:pressed {{ background: #c9a41f; }}
 QPushButton#main:disabled {{ background: #4a4a4a; color: #a8a8a8; border-color: #4a4a4a; }}
 QListWidget {{ background: transparent; border: 0; outline: 0; }}
 QListWidget::item {{ border: 2px solid transparent; border-radius: 4px; padding: 2px; }}
 QListWidget::item:selected {{ border: 2px solid {YELLOW}; background: #333333; }}
 QProgressBar {{ background: #333333; border: 0; border-radius: 3px; max-height: 6px; }}
 QProgressBar::chunk {{ background: {YELLOW}; border-radius: 3px; }}
+QSlider {{ min-height: 24px; }}
+QSlider::groove:horizontal {{ height: 4px; background: #555555; border-radius: 2px; }}
+QSlider::handle:horizontal {{ width: 16px; margin: -6px 0; border-radius: 8px; background: {YELLOW}; }}
+QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus {{ background: #ffffff; }}
+QToolTip {{ background: #333333; color: #ededed; border: 1px solid #5c5c5c; padding: 4px; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
 QScrollBar::handle:vertical {{ background: #6a6a6a; border-radius: 5px; min-height: 30px; }}
 QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background: none; height: 0; }}
 QMenuBar {{ background: #333333; }} QMenuBar::item:selected, QMenu::item:selected {{ background: #505050; }}
 QMenu {{ background: #333333; }}
 """
-
-
-def pixmap(rgb) -> QPixmap:
-    rgb = np.ascontiguousarray(rgb)
-    h, w = rgb.shape[:2]
-    return QPixmap.fromImage(QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy())
-
-
-def list_icon(pic) -> QIcon:
-    icon = QIcon(pic)
-    icon.addPixmap(pic, QIcon.Mode.Selected)  # no blue tint over the chosen photo
-    return icon
 
 
 class Signals(QObject):
@@ -81,125 +77,33 @@ class Thumb(QRunnable):
         self.signals.done.emit(self.shot, files.thumbnail(self.shot.path))
 
 
-class Photo(QWidget):
-    """A picture that keeps its proportions, reports clicks as shares of the picture, and can mark the eye."""
-    clicked = Signal(float, float)
-    opened = Signal()
-
-    def __init__(self, name="", parent=None):
-        super().__init__(parent)
-        self.pic, self.mark = None, None
-        self.scaled = None
-        self.setAccessibleName(name)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setMinimumSize(120, 80)
-
-    def show_picture(self, pic):
-        self.pic, self.scaled = pic, None
-        self.update()
-
-    def area(self) -> QRectF:
-        if self.pic is None or self.pic.isNull():
-            return QRectF()
-        size = QSize(self.pic.size()).scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
-        return QRectF((self.width() - size.width()) / 2, (self.height() - size.height()) / 2, size.width(), size.height())
-
-    def paintEvent(self, _):
-        p = QPainter(self)
-        p.setRenderHints(QPainter.RenderHint.SmoothPixmapTransform | QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), QColor("#111111"))
-        if self.pic is None:
-            return
-        area, ratio = self.area(), self.devicePixelRatioF()
-        size = area.size().toSize() * ratio
-        if self.scaled is None or self.scaled.size() != size:
-            self.scaled = self.pic.scaled(size, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        small = self.scaled
-        p.drawPixmap(area, small, QRectF(small.rect()))
-        if self.mark:
-            at = QPointF(area.x() + self.mark[0] * area.width(), area.y() + self.mark[1] * area.height())
-            for color, width in (("#000000", 5), (YELLOW, 2.5)):
-                p.setPen(QPen(QColor(color), width))
-                p.drawEllipse(at, 9, 9)
-
-    def mousePressEvent(self, e):
-        area = self.area()
-        if e.button() == Qt.MouseButton.LeftButton and area.contains(e.position()):
-            self.clicked.emit((e.position().x() - area.x()) / area.width(), (e.position().y() - area.y()) / area.height())
-
-    def mouseDoubleClickEvent(self, e):
-        self.opened.emit()
-
-
-class Card(QPushButton):
-    """One of the four versions."""
-    opened = Signal()
-
-    def __init__(self, look):
-        super().__init__()
-        self.setCheckable(True)
-        self.setAccessibleName(LOOKS[look].name)
-        self.setToolTip("לחיצה כפולה מגדילה")
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setStyleSheet(f"""QPushButton {{ background: #262626; border: 3px solid #262626; padding: 0; text-align: right; }}
-            QPushButton:hover {{ border-color: #6a6a6a; }} QPushButton:focus {{ border-color: #ffffff; }}
-            QPushButton:checked {{ background: {YELLOW}; border-color: {YELLOW}; }}""")
-        self.photo = Photo(LOOKS[look].name)
-        self.photo.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.name = QLabel(LOOKS[look].name)
-        self.name.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        box = QVBoxLayout(self)
-        box.setContentsMargins(3, 3, 3, 3)
-        box.setSpacing(0)
-        box.addWidget(self.photo, 1)
-        box.addWidget(self.name)
-        self.toggled.connect(self.paint_name)
-        self.paint_name(False)
-
-    def paint_name(self, on):
-        self.name.setStyleSheet(f"padding: 8px 12px; font-size: 16px; color: {'#1c1c1c' if on else '#ededed'};")
-
-    def mouseDoubleClickEvent(self, e):
-        self.opened.emit()
-
-
-class Viewer(QDialog):
-    """Large view; hold the button (or Space) to see the original."""
-
-    def __init__(self, title, edited, original, parent):
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.edited, self.original = edited, original
-        self.photo = Photo(title)
-        self.photo.show_picture(edited)
-        self.photo.opened.connect(self.accept)
-        hold = QPushButton("להחזיק כדי לראות את המקור")
-        hold.pressed.connect(lambda: self.photo.show_picture(self.original))
-        hold.released.connect(lambda: self.photo.show_picture(self.edited))
-        close = QPushButton("סגירה")
-        close.clicked.connect(self.accept)
-        row = QHBoxLayout()
-        row.addWidget(hold)
-        row.addStretch()
-        row.addWidget(close)
-        box = QVBoxLayout(self)
-        box.addWidget(self.photo, 1)
-        box.addLayout(row)
-        hold.setFocus()
-        self.resize(parent.size())
-
-
 class Shot:
     """What the window remembers about each photo in the list."""
 
     def __init__(self, path):
         self.path = path
         self.original = None    # pixels, small
-        self.views = {}         # look -> whole edited picture, small
+        self.alpha = None       # where the insect is
+        self.views = {}         # look -> (insect, background), small
+        self.edits = {}         # look -> Edit, once it was opened for editing
+        self.fix = []           # strokes that correct the insect's outline
         self.eye, self.facing = None, 0
+        self.frame = (0, 0, 1, 1)
         self.found, self.error, self.look = True, None, "natural"
         self.busy, self.stage = False, ""
-        self.box = (0, 0, 1, 1)  # where the insect is
+        self.pictures = {}      # look -> finished pixmap for the cards
+
+    def suggest(self, look):
+        return crop_box(self.alpha.shape[::-1], self.frame, LOOKS[look], self.eye, self.facing)
+
+    def picture(self, look):
+        if look not in self.views or self.alpha is None:
+            return None
+        if look not in self.pictures:
+            e = self.edits.get(look)
+            whole = edits.compose(*self.views[look], self.alpha, e)
+            self.pictures[look] = pixmap(edits.place(whole, e.geometry if e else edits.Geometry(self.suggest(look))))
+        return self.pictures[look]
 
 
 class Window(QMainWindow):
@@ -223,6 +127,12 @@ class Window(QMainWindow):
         self.pages = QStackedWidget()
         self.pages.addWidget(self._welcome())
         self.pages.addWidget(self._work())
+        self.editor = Editor()
+        self.editor.leave.connect(self.close_editor)
+        self.editor.save.connect(self.save)
+        self.editor.changed.connect(self.edit_changed)
+        self.editor.fix_wanted.connect(self.fix_outline)
+        self.pages.addWidget(self.editor)
         self.setCentralWidget(self.pages)
         self._menu()
 
@@ -251,9 +161,7 @@ class Window(QMainWindow):
         title.setObjectName("title")
         info = QLabel("אפשר לפתוח RAW של Canon, JPEG או TIFF, וגם כמה תמונות יחד.")
         info.setObjectName("quiet")
-        pick = QPushButton("בחירת תמונות")
-        pick.setObjectName("main")
-        pick.clicked.connect(self.pick_files)
+        pick = button("בחירת תמונות", "folder", main=True, act=self.pick_files)
         for w in (icon, title, info, pick):
             box.addWidget(w, 0, Qt.AlignmentFlag.AlignHCenter)
         return page
@@ -289,8 +197,7 @@ class Window(QMainWindow):
         self.list.setFixedHeight(92)
         self.list.setAccessibleName("התמונות שלי")
         self.list.currentRowChanged.connect(self.choose_shot)
-        add = QPushButton("הוספת תמונות")
-        add.clicked.connect(self.pick_files)
+        add = button("הוספת תמונות", "add", act=self.pick_files)
         self.original = Photo("המקור")
         self.original.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.original.setMinimumHeight(120)
@@ -303,19 +210,13 @@ class Window(QMainWindow):
         faces.setSpacing(6)
         self.faces = QButtonGroup(self)
         for text, value in (("ימינה", 1), ("למצלמה", 0), ("שמאלה", -1)):
-            b = QPushButton(text)
-            b.setCheckable(True)
+            b = button(text, check=True)
             b.setStyleSheet("padding: 8px 4px;")
             self.faces.addButton(b, value + 1)
             faces.addWidget(b)
         self.faces.idClicked.connect(self.turn)
-        self.look_name, self.look_text = QLabel(), QLabel()
-        self.look_name.setObjectName("look")
-        self.look_text.setObjectName("quiet")
-        self.look_text.setWordWrap(True)
-        self.save_button = QPushButton("שמירת הגרסה")
-        self.save_button.setObjectName("main")
-        self.save_button.clicked.connect(self.save)
+        self.edit_button = button("עריכה ידנית", "edit", act=self.open_editor)
+        self.save_button = button("שמירת הגרסה", "save", main=True, act=self.save)
         box.addWidget(self._head("התמונות שלי"))
         box.addWidget(self.list)
         box.addWidget(add)
@@ -328,7 +229,7 @@ class Window(QMainWindow):
         box.addStretch()
         bottom = QVBoxLayout()
         bottom.setContentsMargins(18, 0, 18, 0)
-        for x in (self.look_name, self.look_text, self.save_button):
+        for x in (self.edit_button, self.save_button):
             bottom.addWidget(x)
         outer.addWidget(scroll, 1)
         outer.addLayout(bottom)
@@ -347,10 +248,10 @@ class Window(QMainWindow):
         grid.setSpacing(16)
         self.cards, group = {}, QButtonGroup(self)
         for i, look in enumerate(LOOKS):
-            c = self.cards[look] = Card(look)
+            c = self.cards[look] = Card(LOOKS[look].name, ABOUT[look])
             group.addButton(c)
             c.clicked.connect(lambda _=False, k=look: self.choose_look(k))
-            c.opened.connect(lambda k=look: self.enlarge(k))
+            c.opened.connect(lambda k=look: (self.choose_look(k), self.open_editor()))
             grid.addWidget(c, i // 2, i % 2)
         for i in (0, 1):
             grid.setRowStretch(i, 1)
@@ -435,10 +336,10 @@ class Window(QMainWindow):
         if self.waiting_save:
             saved, args = self.waiting_save
             self.waiting_save = None
-            self.working = (self.engine.send("save", path=saved.path, **args), "save", saved)
+            self.working = (self.engine.send("save", path=saved.path, fix=saved.fix, **args), "save", saved)
         elif shot and not shot.error and len(shot.views) < len(LOOKS):
             shot.busy, shot.stage = True, ""
-            self.working = (self.engine.send("analyse", path=shot.path), "analyse", shot)
+            self.working = (self.engine.send("analyse", path=shot.path, fix=shot.fix), "analyse", shot)
 
     def on_message(self, kind, task, a, b):
         if not self.working or self.working[0] != task:
@@ -448,6 +349,7 @@ class Window(QMainWindow):
             if job == "save":
                 if a == "save":
                     self.bar.setValue(b)
+                    self.editor.status.setText(f"שומר בגודל מלא: {b}%")
             else:
                 self.on_step(shot, a, b)
             return
@@ -458,6 +360,8 @@ class Window(QMainWindow):
             shot.busy = False
             if kind == "failed":
                 shot.error = a
+                if shot is self.shot() and self.pages.currentIndex() == 2:
+                    self.pages.setCurrentIndex(1)
         self.next_task()
         if job != "save" or (self.shot() and self.shot().busy):
             self.refresh()
@@ -471,9 +375,14 @@ class Window(QMainWindow):
         if name == "opened":
             shot.original = (np.clip(value, 0, 1) * 255 + .5).astype(np.uint8)
         elif name == "eye":
-            shot.eye, shot.found, shot.box = value
+            eye, shot.found, shot.frame, shot.alpha = value
+            shot.eye = shot.eye or eye
         elif name == "view":
             shot.views[value[0]] = value[1]
+            shot.pictures.pop(value[0], None)
+            if len(shot.views) == len(LOOKS) and shot is self.shot() and self.pages.currentIndex() == 2:
+                self.editor.set_busy(False)
+                self.editor.load_layers()
         shot.stage = name
         if shot is self.shot():
             if name in ("opened", "eye", "view"):
@@ -504,40 +413,67 @@ class Window(QMainWindow):
         shot = self.shot()
         if shot and shot.eye:
             shot.eye = (x, y)
+            shot.pictures.clear()
             self.refresh()
 
     def turn(self, button):
         if self.shot():
             self.shot().facing = button - 1
+            self.shot().pictures.clear()
             self.refresh()
 
-    def view(self, shot, look):
-        """The chosen version, cropped for the current eye and direction."""
-        full = shot.views[look]
-        return cut(full, crop_box(full.shape[1::-1], shot.box, LOOKS[look], shot.eye, shot.facing))
+    # ---- editing
 
-    def enlarge(self, look):
+    def open_editor(self):
         shot = self.shot()
-        if shot and look in shot.views:
-            self.choose_look(look)
-            box = crop_box(shot.original.shape[1::-1], shot.box, LOOKS[look], shot.eye, shot.facing)
-            Viewer(f"{shot.path.name} - {LOOKS[look].name}", pixmap(self.view(shot, look)), pixmap(cut(shot.original, box)), self).exec()
+        if not shot or shot.look not in shot.views or shot.busy:
+            return
+        look = shot.look
+        if look not in shot.edits:
+            e = shot.edits[look] = edits.new_edit(shot.suggest(look), shot.eye)
+            whole = e.geometry.rect == (0, 0, 1, 1)
+            e.geometry.ratio = "original" if whole or not LOOKS[look].portrait else "4:5"
+        self.editor.open(shot, look, shot.edits[look])
+        self.pages.setCurrentIndex(2)
+
+    def edit_changed(self):
+        shot = self.shot()
+        shot.pictures.pop(self.editor.look, None)
+
+    def close_editor(self):
+        self.editor.commit()
+        shot, look = self.shot(), self.editor.look
+        e = shot.edits.get(look)
+        if e and not e.changed and not e.areas[4:] and e.geometry.rect == shot.suggest(look) and not (e.geometry.angle or e.geometry.flip or e.geometry.quarter):
+            del shot.edits[look]  # nothing was changed: keep following the eye and direction
+        shot.pictures.pop(look, None)
+        self.pages.setCurrentIndex(1)
+        self.refresh()
+
+    def fix_outline(self, strokes):
+        shot = self.shot()
+        shot.fix, shot.views, shot.pictures = strokes, {}, {}
+        self.editor.set_busy(True, "מעדכן את הסימון של החרק")
+        self.next_task()
 
     def refresh(self):
         shot = self.shot()
         if not shot:
             return
         self.original.show_picture(pixmap(shot.original) if shot.original is not None else None)
-        self.original.mark = shot.eye
+        self.original.marks = [shot.eye] if shot.eye else []
+        self.original.update()
         self.faces.button(shot.facing + 1).setChecked(True)
         for b in self.faces.buttons():
             b.setEnabled(bool(shot.eye))
         for look, card in self.cards.items():
-            card.photo.show_picture(pixmap(self.view(shot, look)) if look in shot.views else None)
+            card.photo.show_picture(shot.picture(look))
+            card.edited = look in shot.edits
             card.setChecked(look == shot.look)
-        self.look_name.setText(LOOKS[shot.look].name)
-        self.look_text.setText(ABOUT[shot.look])
-        self.save_button.setEnabled(shot.look in shot.views and not shot.busy and not self.saving)
+            card.paint_name()
+        ready = shot.look in shot.views and not shot.busy
+        self.edit_button.setEnabled(ready)
+        self.save_button.setEnabled(ready and not self.saving)
         text = shot.error and f"לא הצלחתי לפתוח את {shot.path.name}. {shot.error}"
         if not text and not shot.found:
             text = "לא מצאתי חרק בתמונה, ולכן כל התמונה נערכה כרקע."
@@ -553,7 +489,7 @@ class Window(QMainWindow):
         self.bar.setVisible(waiting)
         if waiting:
             stage = shot.stage
-            words = {"": "פותח את התמונה", "opened": "מחפש את החרק", "found": "מנקה את הקצוות", "eye": "מכין ארבע גרסאות", "view": "מכין ארבע גרסאות"}
+            words = {"": "פותח את התמונה", "opened": "מחפש את החרק", "found": "מנקה את הקצוות", "fixing": "מעדכן את הסימון", "eye": "מכין ארבע גרסאות", "view": "מכין ארבע גרסאות"}
             if stage.startswith("download"):
                 self.status.setText(f"מוריד את מודל הזיהוי, רק בפעם הראשונה: {stage.split()[1]}%")
                 self.bar.setRange(0, 100)
@@ -562,7 +498,7 @@ class Window(QMainWindow):
                 self.status.setText(words.get(stage, ""))
                 self.bar.setRange(0, 0)
         else:
-            self.status.setText("לחיצה כפולה על גרסה מגדילה אותה." if shot.views else "")
+            self.status.setText("לחיצה כפולה על גרסה פותחת אותה לעריכה." if shot.views else "")
 
     # ---- saving
 
@@ -589,18 +525,27 @@ class Window(QMainWindow):
         self.bar.setValue(0)
         self.bar.show()
 
-        self.waiting_save = shot, {"look": shot.look, "eye": shot.eye, "facing": shot.facing, "target": target}
+        self.editor.commit()
+        self.waiting_save = shot, {"look": shot.look, "eye": shot.eye, "facing": shot.facing, "target": target,
+                                   "edit": copy.deepcopy(shot.edits.get(shot.look))}
+        self.editor.set_busy(True, "שומר בגודל מלא")
         self.next_task()
 
     def on_saved(self, path):
         self.saving = False
+        self.editor.set_busy(False, f"נשמר: {path.name}")
         self.refresh()
+        for b, text in ((self.save_button, "שמירת הגרסה"), (self.editor.save_button, "שמירת התמונה")):
+            b.setText(" נשמר")
+            b.setIcon(icon("check", DARK))
+            QTimer.singleShot(2500, b, lambda b=b, t=text: (b.setText(f" {t}"), b.setIcon(icon("save", DARK))))
         if not (self.shot() and self.shot().busy):
             url = QUrl.fromLocalFile(str(path.parent)).toString()
             self.status.setText(f'נשמר: {path.name} · <a style="color:{YELLOW}" href="{url}">פתיחת התיקייה</a>')
 
     def on_save_failed(self, text):
         self.saving = False
+        self.editor.set_busy(False)
         self.refresh()
         QMessageBox.warning(self, "השמירה נכשלה", text)
 
@@ -611,6 +556,7 @@ class Window(QMainWindow):
         self.hide()
         self.quick.clear()
         self.quick.waitForDone()
+        self.editor.pool.waitForDone()
         self.engine.stop()
         e.accept()
 
@@ -625,7 +571,7 @@ def main():
     app.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
     app.setStyleSheet(STYLE)
     w = Window()
-    w.show()
+    w.showMaximized()
     if sys.argv[1:]:
         w.add(sys.argv[1:])
     return app.exec()

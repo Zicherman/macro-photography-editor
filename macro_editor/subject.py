@@ -139,3 +139,61 @@ def guess_eye(focus, alpha):
     """Best guess: the sharpest spot. Often right, not always, so the app asks for confirmation."""
     y, x = np.unravel_index(np.argmax(blur(focus * (alpha > .9).astype(np.float32), 20)), alpha.shape)
     return x / alpha.shape[1], y / alpha.shape[0]
+
+
+def reach(rgb, alpha, mask):
+    """Everything that belongs to the insect, for framing only: also antennae and legs that the mask lost.
+
+    Thin lines that start at the body are followed outwards. A grass stem may be followed too, which only
+    leaves more room, so mistakes here are harmless."""
+    h, w = alpha.shape
+    body = (np.maximum(alpha, mask) > .5).astype(np.uint8)
+    if body.sum() < 200:
+        return body
+    ys, xs = np.nonzero(body)
+    bw, bh = xs.max() - xs.min(), ys.max() - ys.min()
+    light = (cv2.GaussianBlur(cv2.cvtColor(np.clip(rgb, 0, 1).astype(np.float32), cv2.COLOR_RGB2GRAY), (0, 0), 1) * 255).astype(np.uint8)
+    k = _disc(7)
+    line = np.maximum(cv2.morphologyEx(light, cv2.MORPH_TOPHAT, k), cv2.morphologyEx(light, cv2.MORPH_BLACKHAT, k)).astype(np.float32)
+    line = line / (12 + .25 * blur(light.astype(np.float32), 20))           # a faint line counts on a dark background
+    near = cv2.dilate(body, _disc(max(int(max(bw, bh) * .45), 12)))
+    thin = ((line > .42) & (near > 0) & (body == 0)).astype(np.uint8)
+    thin = cv2.morphologyEx(thin, cv2.MORPH_CLOSE, _disc(3))
+    n, label, stat, _ = cv2.connectedComponentsWithStats(thin)
+    touch = np.unique(label[cv2.dilate(body, _disc(6)) > 0])
+    out = body.copy()
+    for i in touch:
+        x, y, cw, ch, area = stat[i]
+        length = float(np.hypot(cw, ch))
+        if i and length > 25 and area < length * 14 and not (x == 0 or y == 0 or x + cw == w or y + ch == h):
+            out[label == i] = 1
+    return out
+
+
+def grow(rgb, mask, add, remove=None):
+    """Extend a brush stroke to the whole part it touches: a line along a leg takes the leg."""
+    h, w = mask.shape
+    k = 700 / w
+    size = (700, max(round(h * k), 1))
+    small = (np.clip(cv2.resize(rgb, size, interpolation=cv2.INTER_AREA), 0, 1) * 255).astype(np.uint8)
+    seed = cv2.resize(add.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0
+    have = cv2.resize(mask.astype(np.float32), size, interpolation=cv2.INTER_AREA) > .9
+    if not seed.any():
+        return add
+    g = np.full(seed.shape, cv2.GC_PR_BGD, np.uint8)
+    width = max(int(np.ceil(cv2.distanceTransform(seed.astype(np.uint8), cv2.DIST_L2, 3).max())), 2)
+    g[cv2.dilate(seed.astype(np.uint8), _disc(width * 10)) == 0] = cv2.GC_BGD   # only near the stroke
+    g[seed] = cv2.GC_FGD
+    if remove is not None:
+        g[cv2.resize(remove.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST) > 0] = cv2.GC_BGD
+    try:
+        cv2.grabCut(small, g, None, np.zeros((1, 65)), np.zeros((1, 65)), 4, cv2.GC_INIT_WITH_MASK)
+    except cv2.error:
+        return add
+    part = ((g == cv2.GC_FGD) | (g == cv2.GC_PR_FGD)).astype(np.uint8)
+    part = cv2.morphologyEx(part, cv2.MORPH_OPEN, _disc(1)) | seed
+    _, label = cv2.connectedComponents((part | have).astype(np.uint8))
+    part = np.isin(label, np.unique(label[seed])) & (part > 0)
+    out = cv2.resize(part.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+    inner = cv2.erode(out, _disc(4))                                            # the edge itself is left to refine()
+    return (inner | add.astype(np.uint8)).astype(np.uint8)

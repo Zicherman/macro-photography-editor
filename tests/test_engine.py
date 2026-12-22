@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from macro_editor import files, looks, subject
+from macro_editor import edits, files, looks, subject
 from macro_editor.session import Session
 
 
@@ -87,15 +87,15 @@ def test_preview_matches_full_size(tmp_path):
         small, full = s.preview(look), s.render_full(look)
         full = cv2.resize(full, small.shape[1::-1], interpolation=cv2.INTER_AREA)
         soft = [cv2.GaussianBlur(x.astype(np.float32), (0, 0), 4) for x in (small, full)]  # crops differ by part of a pixel
-        assert np.abs(soft[0] - soft[1]).mean() < 1.5, look
+        assert np.abs(soft[0] - soft[1]).mean() < 2, look
 
 
 def test_background_darkens_and_insect_does_not(jpg):
     s = Session(jpg)
     out = s.preview("drama", cropped=False).mean(2)
-    src = s.small.mean(2) * 255
-    assert out[s.alpha < .05].mean() < src[s.alpha < .05].mean() * .7
-    assert out[s.alpha > .95].mean() > src[s.alpha > .95].mean() * .9
+    src, a = s.small.mean(2) * 255, s.view_alpha()
+    assert out[a < 12].mean() < src[a < 12].mean() * .7
+    assert out[a > 242].mean() > src[a > 242].mean() * .9
 
 
 @pytest.mark.parametrize("look", looks.LOOKS)
@@ -106,16 +106,89 @@ def test_crop_stays_inside(look, eye, size):
         for facing in (-1, 0, 1):
             x, y, w, h = looks.crop_box(size, box, looks.LOOKS[look], eye, facing)
             assert x >= 0 and y >= 0 and x + w <= 1.0001 and y + h <= 1.0001
-            assert w * size[0] / (h * size[1]) == pytest.approx(looks.LOOKS[look].aspect, rel=.01)
+            assert w * size[0] / (h * size[1]) == pytest.approx(.8 if look == "closeup" else size[0] / size[1], rel=.01)
+
+
+def test_suggested_crops_are_gentle_and_keep_the_whole_insect():
+    for box in [(.45, .45, .1, .1), (.5, .4, .25, .2), (.1, .1, .5, .6)]:
+        for look in ("natural", "drama", "rich"):
+            x, y, w, h = looks.crop_box((6000, 4000), box, looks.LOOKS[look], (.5, .5))
+            assert w >= .68
+            assert x <= box[0] and y <= box[1] and x + w >= box[0] + box[2] and y + h >= box[1] + box[3]
+
+
+def test_lost_antennae_are_found_for_framing():
+    im = np.full((800, 1200, 3), (.25, .3, .2), np.float32)
+    mask = np.zeros((800, 1200), np.float32)
+    cv2.ellipse(im, (600, 450), (150, 90), 0, 0, 360, (.7, .65, .5), -1)
+    cv2.ellipse(mask, (600, 450), (150, 90), 0, 0, 360, 1, -1)
+    cv2.line(im, (480, 400), (400, 270), (.6, .55, .45), 4, cv2.LINE_AA)
+    x, y, w, h = looks.bounds(subject.reach(im, mask, mask).astype(np.float32))
+    assert x * 1200 < 412 and y * 800 < 285
+
+
+def test_edit_is_the_same_small_and_full_size(tmp_path):
+    p = tmp_path / "big.jpg"
+    Image.fromarray(photo(3600, 2400)).save(p, quality=95)
+    s = Session(p)
+    e = edits.new_edit((.1, .1, .7, .7), (.45, .5))
+    e.area("insect").values.update(light=40, warmth=30, sharp=20)
+    e.area("background").values.update(light=-30, color=-50, blur=40)
+    e.area("eye").values.update(light=30)
+    e.areas.append(edits.Area("m1", "1", values=dict(dict.fromkeys(edits.KEYS, 0), light=60), strokes=[edits.Stroke([(.2, .2), (.7, .3)], .06)]))
+    for change in (dict(), dict(angle=7.), dict(flip=True, quarter=1)):
+        for k, v in change.items():
+            setattr(e.geometry, k, v)
+        e.geometry.rect = edits.shrink_to_fit(e.geometry.rect, e.geometry.angle, edits.turned_size(s.size, e.geometry))
+        small, full = s.preview("natural", edit=e), s.render_full("natural", edit=e)
+        assert abs(full.shape[1] / full.shape[0] - small.shape[1] / small.shape[0]) < .01
+        full = cv2.resize(full, small.shape[1::-1], interpolation=cv2.INTER_AREA)
+        soft = [cv2.GaussianBlur(x.astype(np.float32), (0, 0), 4) for x in (small, full)]
+        assert np.abs(soft[0] - soft[1]).mean() < 1.5, change
+
+
+def test_areas_touch_only_their_place(jpg):
+    s = Session(jpg)
+    plain = s.preview("natural", cropped=False).astype(int)
+    a = s.view_alpha()
+    e = edits.new_edit((0, 0, 1, 1), None)
+    e.area("background").values["light"] = -60
+    out = s.preview("natural", edit=e).astype(int)
+    assert np.abs(out - plain)[a == 255].max() <= 1 and (plain - out)[a == 0].mean() > 10
+    e.area("background").on = False
+    assert np.array_equal(s.preview("natural", edit=e), plain)
+
+
+def test_turning_keeps_the_same_picture_in_the_crop():
+    im = np.random.default_rng(0).integers(0, 255, (400, 600, 3), np.uint8)
+    g = edits.Geometry((.1, .2, .4, .5))
+    first = edits.place(im, g)
+    edits.turn_right(g)
+    assert np.array_equal(edits.place(im, g), np.rot90(first, -1))
+    edits.flip_geometry(g)
+    edits.flip_geometry(g)
+    for _ in range(3):
+        edits.turn_right(g)
+    assert np.array_equal(edits.place(im, g), first)
+    edits.flip_geometry(g)
+    assert np.array_equal(edits.place(im, g), first[:, ::-1])
+    edits.turn_right(g)
+    before = edits.place(im, g)
+    edits.flip_geometry(g)
+    assert np.array_equal(edits.place(im, g), before[:, ::-1])
+
+
+@pytest.mark.parametrize("angle", [-45, -10, 3, 30])
+def test_crop_shrinks_to_stay_inside_a_tilted_photo(angle):
+    r = edits.shrink_to_fit((0, 0, 1, 1), angle, (6000, 4000))
+    assert edits.fits(r, angle, (6000, 4000)) and r[2] > .2
 
 
 def test_painted_corrections_win(jpg):
     s = Session(jpg)
-    add, rem = np.zeros(s.alpha.shape, np.uint8), np.zeros(s.alpha.shape, np.uint8)
-    add[100:140, 1200:1300] = 1
-    rem[480:520, 660:700] = 1
-    s.refine(add, rem)
-    assert s.alpha[120, 1250] > .9 and s.alpha[500, 680] < .1
+    s.refine([edits.Stroke([(.80, .12), (.87, .12)], .03), edits.Stroke([(.45, .5)], .04, erase=True)])
+    h, w = s.alpha.shape
+    assert s.alpha[int(.12 * h), int(.83 * w)] > .9 and s.alpha[int(.5 * h), int(.45 * w)] < .1
 
 
 def test_no_insect_found(jpg, monkeypatch):

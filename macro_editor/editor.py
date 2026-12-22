@@ -1,0 +1,890 @@
+"""The manual editing screen: areas, painted masks, crop and angle, fixing the insect's outline."""
+from __future__ import annotations
+
+import copy
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
+from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSlider,
+                               QStackedWidget, QVBoxLayout, QWidget)
+
+from . import edits
+from .looks import LOOKS
+from .widgets import YELLOW, button, icon, pixmap, ring
+
+SLIDERS = (("light", "בהירות", -100), ("contrast", "ניגודיות", -100), ("color", "עוצמת צבע", -100),
+           ("warmth", "קר או חם", -100), ("sharp", "חדות", 0), ("blur", "טשטוש", 0))
+RATIOS = (("original", "מקורי"), ("free", "חופשי"), ("1:1", "1:1"), ("4:5", "4:5"), ("3:2", "3:2"), ("16:9", "16:9"))
+LIVE_WIDTH = 1000
+
+
+class Canvas(QWidget):
+    """Shows the photo. Wheel zooms; right or middle drag moves. Can paint, pick points, or edit a crop."""
+    stroke_done = Signal(object)
+    picked = Signal(float, float)
+    cropped = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.pic, self.mode = None, "view"
+        self.zoom, self.shift = 1., QPointF(0, 0)
+        self.brush, self.erase, self.ink = .03, False, QColor(255, 60, 60, 130)
+        self.points, self.under, self.marks, self.mark_size = [], None, [], 0
+        self.rect, self.angle, self.ratio, self.shape_size = (0, 0, 1, 1), 0., None, (3, 2)
+        self.grab_at, self.pan, self.cursor_at = None, None, None
+        self.setMouseTracking(True)
+        self.setMinimumSize(320, 240)
+        self.setAccessibleName("התמונה בעריכה")
+
+    # ---- geometry
+
+    def area(self) -> QRectF:
+        if self.pic is None:
+            return QRectF()
+        pad = 14 if self.mode == "crop" else 0
+        k = min((self.width() - 2 * pad) / self.pic.width(), (self.height() - 2 * pad) / self.pic.height()) * self.zoom
+        w, h = self.pic.width() * k, self.pic.height() * k
+        return QRectF((self.width() - w) / 2 + self.shift.x(), (self.height() - h) / 2 + self.shift.y(), w, h)
+
+    def share(self, pos):
+        a = self.area()
+        return (pos.x() - a.x()) / a.width(), (pos.y() - a.y()) / a.height()
+
+    def at(self, x, y):
+        a = self.area()
+        return QPointF(a.x() + x * a.width(), a.y() + y * a.height())
+
+    def fit(self):
+        self.zoom, self.shift = 1., QPointF(0, 0)
+        self.update()
+
+    def set_mode(self, mode):
+        if mode != self.mode:
+            self.mode, self.points, self.grab_at = mode, [], None
+            self.fit()
+            self.setCursor(Qt.CursorShape.CrossCursor if mode in ("paint", "pick") else Qt.CursorShape.ArrowCursor)
+
+    def show_picture(self, pic):
+        self.pic = pic
+        self.update()
+
+    # ---- drawing
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.RenderHint.SmoothPixmapTransform | QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect_(), QColor("#111111"))
+        if self.pic is None:
+            return
+        a = self.area()
+        p.drawPixmap(a, self.pic, QRectF(self.pic.rect()))
+        if self.under is not None:
+            p.drawPixmap(a, self.under, QRectF(self.under.rect()))
+        if self.mode == "paint":
+            self._ink(p, a)
+        if self.mode == "pick":
+            for x, y in self.marks:
+                ring(p, self.at(x, y), max(self.mark_size * a.width(), 5))
+        if self.mode == "crop":
+            self._frame(p, a)
+
+    def rect_(self):
+        return QRectF(0, 0, self.width(), self.height())
+
+    def _ink(self, p, a):
+        if self.points:
+            color = QColor(30, 30, 30, 150) if self.erase else self.ink
+            pen = QPen(color, self.brush * a.width(), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            if len(self.points) == 1:
+                p.drawPoint(self.at(*self.points[0]))
+            else:
+                path = QPainterPath(self.at(*self.points[0]))
+                for q in self.points[1:]:
+                    path.lineTo(self.at(*q))
+                p.drawPath(path)
+        if self.cursor_at is not None:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for c, w in ((QColor(0, 0, 0, 160), 3), (QColor(255, 255, 255, 230), 1.2)):
+                p.setPen(QPen(c, w))
+                r = self.brush * a.width() / 2
+                p.drawEllipse(self.cursor_at, r, r)
+
+    def _box(self):
+        x, y, w, h = self.rect
+        return QRectF(self.at(x, y), self.at(x + w, y + h))
+
+    def _frame(self, p, a):
+        b = self._box()
+        outside = QPainterPath()
+        outside.addRect(a)
+        hole = QPainterPath()
+        hole.addRect(b)
+        p.fillPath(outside.subtracted(hole), QColor(0, 0, 0, 150))
+        p.setPen(QPen(QColor(255, 255, 255, 90), 1))
+        for i in (1, 2):
+            p.drawLine(QPointF(b.x() + b.width() * i / 3, b.top()), QPointF(b.x() + b.width() * i / 3, b.bottom()))
+            p.drawLine(QPointF(b.left(), b.y() + b.height() * i / 3), QPointF(b.right(), b.y() + b.height() * i / 3))
+        p.setPen(QPen(QColor(YELLOW), 2))
+        p.drawRect(b)
+        p.setBrush(QColor(YELLOW))
+        p.setPen(QPen(QColor("#000000"), 1))
+        for q in self._handles(b).values():
+            p.drawRect(QRectF(q.x() - 6, q.y() - 6, 12, 12))
+
+    def _handles(self, b):
+        cx, cy = b.center().x(), b.center().y()
+        return {(-1, -1): b.topLeft(), (1, -1): b.topRight(), (-1, 1): b.bottomLeft(), (1, 1): b.bottomRight(),
+                (0, -1): QPointF(cx, b.top()), (0, 1): QPointF(cx, b.bottom()), (-1, 0): QPointF(b.left(), cy), (1, 0): QPointF(b.right(), cy)}
+
+    # ---- mouse
+
+    def wheelEvent(self, e):
+        if self.pic is None or self.mode == "crop":
+            return
+        before = self.share(e.position())
+        self.zoom = float(np.clip(self.zoom * 1.0015 ** e.angleDelta().y(), 1, 12))
+        if self.zoom == 1:
+            self.shift = QPointF(0, 0)
+        else:
+            self.shift += e.position() - self.at(*before)
+        self.update()
+
+    def mousePressEvent(self, e):
+        if self.pic is None:
+            return
+        left = e.button() == Qt.MouseButton.LeftButton
+        if not left or self.mode == "view":
+            if self.mode != "crop":
+                self.pan = e.position()
+            return
+        x, y = self.share(e.position())
+        if self.mode == "paint":
+            self.points = [(x, y)]
+        elif self.mode == "pick" and 0 <= x <= 1 and 0 <= y <= 1:
+            self.picked.emit(x, y)
+        elif self.mode == "crop":
+            b = self._box()
+            for key, q in self._handles(b).items():
+                if (q - e.position()).manhattanLength() < 26:
+                    self.grab_at = key, (x, y), self.rect
+                    break
+            else:
+                if b.contains(e.position()):
+                    self.grab_at = (0, 0), (x, y), self.rect
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        self.cursor_at = e.position()
+        if self.pan is not None:
+            self.shift += e.position() - self.pan
+            self.pan = e.position()
+            if self.zoom == 1:
+                self.shift = QPointF(0, 0)
+        elif self.mode == "paint" and self.points and e.buttons() & Qt.MouseButton.LeftButton:
+            q = self.share(e.position())
+            if np.hypot(q[0] - self.points[-1][0], q[1] - self.points[-1][1]) > .002:
+                self.points.append(q)
+        elif self.mode == "crop" and self.grab_at:
+            self.drag(*self.share(e.position()))
+        elif self.mode == "crop":
+            b = self._box()
+            near = next((k for k, q in self._handles(b).items() if (q - e.position()).manhattanLength() < 26), None)
+            shapes = {1: Qt.CursorShape.SizeFDiagCursor, -1: Qt.CursorShape.SizeBDiagCursor}
+            self.setCursor(Qt.CursorShape.SizeAllCursor if near is None and b.contains(e.position()) else
+                           Qt.CursorShape.ArrowCursor if near is None else
+                           shapes.get(near[0] * near[1], Qt.CursorShape.SizeHorCursor if near[0] else Qt.CursorShape.SizeVerCursor))
+        if self.mode in ("paint", "crop") or self.pan is not None:
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        self.pan = None
+        if self.mode == "paint" and self.points and e.button() == Qt.MouseButton.LeftButton:
+            points, self.points = self.points, []
+            self.stroke_done.emit(edits.Stroke(points, self.brush, self.erase))
+        if self.grab_at:
+            self.grab_at = None
+            self.cropped.emit(self.rect)
+        self.update()
+
+    def leaveEvent(self, _):
+        self.cursor_at = None
+        self.update()
+
+    def drag(self, x, y):
+        """Move or resize the crop; the part of the move that would leave the photo is dropped."""
+        (kx, ky), (x0, y0), (l, t, w, h) = self.grab_at
+        dx, dy = x - x0, y - y0
+
+        def moved(s):
+            if not kx and not ky:
+                return l + dx * s, t + dy * s, w, h
+            nw, nh = w + kx * dx * s, h + ky * dy * s
+            nw, nh = max(nw, .04), max(nh, .04)
+            if self.ratio:
+                pw, ph = self.shape_size
+                r = self.ratio * ph / pw          # wanted w/h in shares
+                if kx and (not ky or abs(nw / w - 1) > abs(nh / h - 1)):
+                    nh = nw / r
+                else:
+                    nw = nh * r
+            nl = l + (w - nw if kx < 0 else (w - nw) / 2 if not kx else 0)
+            nt = t + (h - nh if ky < 0 else (h - nh) / 2 if not ky else 0)
+            return nl, nt, nw, nh
+
+        def ok(r):
+            return edits.fits(r, self.angle, self.shape_size)
+
+        if ok(moved(1)):
+            self.rect = moved(1)
+            return
+        if not kx and not ky:                     # slide along the edge
+            for r in ((l + dx, t), (l, t + dy)):
+                if ok((*r, w, h)):
+                    self.rect = (*r, w, h)
+        lo, hi = 0., 1.
+        for _ in range(14):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if ok(moved(mid)) else (lo, mid)
+        best = moved(lo)
+        if kx or ky or abs(dx) + abs(dy) and self.rect == (l, t, w, h):
+            self.rect = best
+
+
+class _Done(QObject):
+    ready = Signal(int, object)
+
+
+class _Compose(QRunnable):
+    def __init__(self, number, layers, edit):
+        super().__init__()
+        self.args, self.number, self.done = (*layers, edit), number, _Done()
+        self.setAutoDelete(False)
+
+    def run(self):
+        self.done.ready.emit(self.number, edits.compose(*self.args))
+
+
+class Labeled(QWidget):
+    """A slider with its name and value; double click on the name returns it to zero."""
+    moved = Signal(int)
+    settled = Signal()
+
+    def __init__(self, name, low, high, unit="", zero=0):
+        super().__init__()
+        self.unit, self.zero = unit, zero
+        self.name, self.number = QLabel(name), QLabel("0")
+        self.name.setToolTip("לחיצה כפולה מאפסת")
+        self.number.setObjectName("quiet")
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(low, high)
+        self.slider.setAccessibleName(name)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setVerticalSpacing(0)
+        grid.addWidget(self.name, 0, 0)
+        grid.addWidget(self.number, 0, 1, Qt.AlignmentFlag.AlignLeft)
+        grid.addWidget(self.slider, 1, 0, 1, 2)
+        self.slider.valueChanged.connect(self._changed)
+        self.slider.sliderReleased.connect(self.settled)
+        self.timer = QTimer(self, singleShot=True, interval=400)  # wheel and keys have no "released"
+        self.timer.timeout.connect(self.settled)
+
+    def _changed(self, v):
+        self._write(v)
+        self.moved.emit(v)
+        if not self.slider.isSliderDown():
+            self.timer.start()
+
+    def _write(self, v):
+        self.number.setText(f"\u200e{v}{self.unit}")
+
+    def set(self, v):
+        self.slider.blockSignals(True)
+        self.slider.setValue(int(round(v)))
+        self.slider.blockSignals(False)
+        self._write(int(round(v)))
+
+    def mouseDoubleClickEvent(self, e):
+        self.slider.setValue(self.zero)
+
+
+class Editor(QWidget):
+    leave = Signal()
+    save = Signal()
+    changed = Signal()           # the edit differs from before
+    fix_wanted = Signal(object)  # new list of strokes for the insect's outline
+
+    def __init__(self):
+        super().__init__()
+        self.shot = self.look = self.edit = None
+        self.live = self.small = None
+        self.selected, self.tab, self.task, self.painting = "all", 0, None, None
+        self.fix_strokes, self.busy = [], False
+        self.past, self.future, self.saved = [], [], None
+        self.pool = QThreadPool()
+        self.pool.setMaxThreadCount(1)
+        self.number, self.running, self.stale, self.full = 0, None, False, None
+        self.comparing = False
+        self._build()
+
+    # ---- layout
+
+    def _build(self):
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        side = QFrame()
+        side.setObjectName("side")
+        side.setFixedWidth(336)
+        col = QVBoxLayout(side)
+        col.setContentsMargins(16, 12, 16, 14)
+        col.setSpacing(10)
+        col.addWidget(button("חזרה לארבע הגרסאות", "back", act=self.leave.emit))
+        tabs = QHBoxLayout()
+        tabs.setSpacing(6)
+        self.tabs = QButtonGroup(self)
+        for i, (text, shape) in enumerate((("צבע", "sun"), ("חיתוך", "crop"), ("סימון", "brush"))):
+            b = button(text, shape, check=True)
+            b.setStyleSheet("padding: 8px 6px;")
+            self.tabs.addButton(b, i)
+            tabs.addWidget(b)
+        self.tabs.idClicked.connect(self.open_tab)
+        col.addLayout(tabs)
+        self.pages = QStackedWidget()
+        for page in (self._color(), self._crop(), self._outline(), self._paint()):
+            scroll = QScrollArea()
+            scroll.setWidget(page)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: #262626; }")
+            self.pages.addWidget(scroll)
+        col.addWidget(self.pages, 1)
+        self.save_button = button("שמירת התמונה", "save", main=True, act=self.save.emit)
+        col.addWidget(self.save_button)
+
+        main = QWidget()
+        box = QVBoxLayout(main)
+        box.setContentsMargins(20, 12, 20, 12)
+        box.setSpacing(10)
+        bar = QHBoxLayout()
+        self.title = QLabel()
+        self.title.setObjectName("look")
+        self.undo_button = button("", "undo", tip="ביטול (Ctrl+Z)", act=self.undo)
+        self.redo_button = button("", "redo", tip="ביצוע מחדש (Ctrl+Y)", act=self.redo)
+        self.fit_button = button("", "fit", tip="התאמה לחלון")
+        self.hold = button("להחזיק: המקור", "eye")
+        self.hold.pressed.connect(lambda: self.compare(True))
+        self.hold.released.connect(lambda: self.compare(False))
+        bar.addWidget(self.title, 1)
+        for b in (self.undo_button, self.redo_button, self.fit_button, self.hold):
+            bar.addWidget(b)
+        self.canvas = Canvas()
+        self.fit_button.clicked.connect(self.canvas.fit)
+        self.canvas.stroke_done.connect(self.add_stroke)
+        self.canvas.picked.connect(self.pick_eye)
+        self.canvas.cropped.connect(self.set_rect)
+        self.status = QLabel()
+        self.status.setObjectName("quiet")
+        box.addLayout(bar)
+        box.addWidget(self.canvas, 1)
+        box.addWidget(self.status)
+        row.addWidget(side)
+        row.addWidget(main, 1)
+        for keys, act in ((QKeySequence.StandardKey.Undo, self.undo), ("Ctrl+Y", self.redo), ("Ctrl+Shift+Z", self.redo)):
+            s = QShortcut(QKeySequence(keys), self, act)
+            s.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+
+    @staticmethod
+    def _page():
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.setContentsMargins(2, 2, 8, 2)
+        box.setSpacing(8)
+        return page, box
+
+    def _color(self):
+        page, box = self._page()
+        self.rows = QVBoxLayout()
+        self.rows.setSpacing(4)
+        box.addLayout(self.rows)
+        box.addWidget(button("סימון אזור חדש ביד", "add", act=lambda: self.start_paint(None)))
+        self.eye_row = QWidget()
+        eye = QVBoxLayout(self.eye_row)
+        eye.setContentsMargins(0, 0, 0, 0)
+        self.eye_pick = button("סימון העין בתמונה", "eye", check=True)
+        self.eye_pick.toggled.connect(lambda _on: self.refresh_canvas())
+        self.eye_size = Labeled("גודל העין", 5, 120)
+        self.eye_size.moved.connect(self.set_eye_size)
+        self.eye_size.settled.connect(self.commit)
+        eye.addWidget(self.eye_pick)
+        eye.addWidget(self.eye_size)
+        box.addWidget(self.eye_row)
+        self.repaint_button = button("המשך ציור האזור", "brush", act=lambda: self.start_paint(self.selected))
+        box.addWidget(self.repaint_button)
+        self.sliders = {}
+        for key, name, low in SLIDERS:
+            s = self.sliders[key] = Labeled(name, low, 100)
+            s.moved.connect(lambda v, k=key: self.set_value(k, v))
+            s.settled.connect(self.commit)
+            box.addWidget(s)
+        box.addWidget(button("איפוס האזור", "reset", act=self.reset_area))
+        box.addStretch()
+        return page
+
+    def _crop(self):
+        page, box = self._page()
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        self.ratios = QButtonGroup(self)
+        for i, (_key, text) in enumerate(RATIOS):
+            b = button(text, check=True)
+            b.setStyleSheet("padding: 8px 4px;")
+            self.ratios.addButton(b, i)
+            grid.addWidget(b, i // 3, i % 3)
+        self.ratios.idClicked.connect(self.set_ratio)
+        box.addLayout(grid)
+        self.angle = Labeled("יישור וסיבוב", -450, 450)
+        self.angle._write = lambda v: self.angle.number.setText(f"\u200e{v / 10:.1f}°")
+        self.angle.moved.connect(self.set_angle)
+        self.angle.settled.connect(self.commit)
+        box.addWidget(self.angle)
+        box.addWidget(button("סיבוב ימינה ב-90 מעלות", "turn", act=lambda: self.reshape(edits.turn_right)))
+        box.addWidget(button("היפוך ימין ושמאל", "flip", act=lambda: self.reshape(edits.flip_geometry)))
+        box.addWidget(button("כל התמונה, בלי חיתוך", "fit", act=lambda: self.reset_crop(True)))
+        box.addWidget(button("חזרה לחיתוך המוצע", "reset", act=lambda: self.reset_crop(False)))
+        note = QLabel("גוררים את המסגרת כדי להזיז, ואת הריבועים כדי לשנות גודל.")
+        note.setObjectName("quiet")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        box.addStretch()
+        return page
+
+    def _outline(self):
+        page, box = self._page()
+        note = QLabel("האדום הוא מה שהתוכנה מזהה כחרק. קו על חלק שחסר משלים את כולו.")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        pair = QHBoxLayout()
+        self.fix_mode = QButtonGroup(self)
+        for i, (text, shape) in enumerate((("להוסיף", "brush"), ("להוריד", "erase"))):
+            b = button(text, shape, check=True)
+            self.fix_mode.addButton(b, i)
+            pair.addWidget(b)
+        self.fix_mode.button(0).setChecked(True)
+        self.fix_mode.idClicked.connect(lambda _i: self.refresh_canvas())
+        box.addLayout(pair)
+        self.fix_size = Labeled("גודל המברשת", 3, 150)
+        self.fix_size.set(20)
+        self.fix_size.moved.connect(lambda _v: self.refresh_canvas())
+        box.addWidget(self.fix_size)
+        self.fix_apply = button("עדכון הסימון", "refresh", main=True, act=self.apply_fix)
+        self.fix_undo = button("ביטול הקו האחרון", "undo", act=self.undo_fix)
+        self.fix_reset = button("חזרה לסימון האוטומטי", "reset", act=self.reset_fix)
+        for b in (self.fix_apply, self.fix_undo, self.fix_reset):
+            box.addWidget(b)
+        more = QLabel("התיקון חל על כל ארבע הגרסאות.")
+        more.setObjectName("quiet")
+        box.addWidget(more)
+        box.addStretch()
+        return page
+
+    def _paint(self):
+        page, box = self._page()
+        self.paint_title = QLabel("סימון אזור חדש")
+        self.paint_title.setObjectName("look")
+        box.addWidget(self.paint_title)
+        note = QLabel("מציירים על התמונה. גלגלת מגדילה, וגרירה בכפתור הימני מזיזה.")
+        note.setObjectName("quiet")
+        note.setWordWrap(True)
+        box.addWidget(note)
+        pair = QHBoxLayout()
+        self.pen_mode = QButtonGroup(self)
+        for i, (text, shape) in enumerate((("מברשת", "brush"), ("מחק", "erase"))):
+            b = button(text, shape, check=True)
+            self.pen_mode.addButton(b, i)
+            pair.addWidget(b)
+        self.pen_mode.button(0).setChecked(True)
+        self.pen_mode.idClicked.connect(lambda _i: self.refresh_canvas())
+        box.addLayout(pair)
+        self.pen_size = Labeled("גודל המברשת", 3, 250)
+        self.pen_size.set(50)
+        self.pen_size.moved.connect(lambda _v: self.refresh_canvas())
+        self.pen_soft = Labeled("רכות הקצה", 0, 60)
+        self.pen_soft.moved.connect(self.set_soft)
+        box.addWidget(self.pen_size)
+        box.addWidget(self.pen_soft)
+        self.pen_undo = button("ביטול הקו האחרון", "undo", act=self.undo_stroke)
+        self.pen_done = button("סיום הסימון", "check", main=True, act=lambda: self.finish_paint(True))
+        for b in (self.pen_undo, self.pen_done, button("יציאה בלי לשמור", "back", act=lambda: self.finish_paint(False))):
+            box.addWidget(b)
+        box.addStretch()
+        return page
+
+    # ---- opening
+
+    def open(self, shot, look, edit):
+        """edit is changed in place, so the window always holds the current one."""
+        if shot is not self.shot or look != self.look:
+            self.selected, self.tab, self.painting = "insect", 0, None
+            self.fix_strokes = list(shot.fix)
+            self.tabs.button(0).setChecked(True)
+            self.past, self.future = [], []
+        self.shot, self.look, self.edit = shot, look, edit
+        self.saved = copy.deepcopy(edit)
+        self.title.setText(f"{LOOKS[look].name} · \u2068{shot.path.name}\u2069")
+        self.load_layers()
+
+    def load_layers(self):
+        s = self.shot
+        self.live = (*s.views[self.look], s.alpha)
+        k = min(1, LIVE_WIDTH / s.alpha.shape[1])
+        size = round(s.alpha.shape[1] * k), round(s.alpha.shape[0] * k)
+        self.small = tuple(cv2.resize(x, size, interpolation=cv2.INTER_AREA) for x in self.live)
+        self.full = edits.compose(*self.small, self.edit)
+        self.canvas.fit()
+        self.refresh()
+        self.render()
+
+    # ---- history
+
+    def commit(self):
+        if self.edit is None or self.edit == self.saved:
+            return
+        self.past.append(self.saved)
+        del self.past[:-60]
+        self.future.clear()
+        self.saved = copy.deepcopy(self.edit)
+        self.changed.emit()
+        self.refresh_history()
+
+    def _restore(self, take, give):
+        if not take or self.painting:
+            return
+        give.append(self.saved)
+        state = take.pop()
+        self.edit.__dict__.update(copy.deepcopy(state).__dict__)
+        self.saved = copy.deepcopy(state)
+        if self.edit.area(self.selected).id != self.selected:
+            self.selected = "insect"
+        self.changed.emit()
+        self.refresh()
+        self.render()
+
+    def undo(self):
+        if self.painting:
+            self.undo_stroke()
+        elif self.tab == 2:
+            self.undo_fix()
+        else:
+            self.commit()
+            self._restore(self.past, self.future)
+
+    def redo(self):
+        self._restore(self.future, self.past)
+
+    # ---- changes
+
+    def current(self):
+        return self.edit.area(self.selected)
+
+    def set_value(self, key, v):
+        area = self.current()
+        area.values[key], area.on = v, True
+        self.render()
+        self.refresh_rows()
+
+    def reset_area(self):
+        self.current().values.update(dict.fromkeys(edits.KEYS, 0))
+        self.commit()
+        self.refresh()
+        self.render()
+
+    def choose(self, name):
+        self.selected = name
+        self.eye_pick.setChecked(False)
+        self.refresh()
+
+    def toggle(self, name):
+        a = self.edit.area(name)
+        a.on = not a.on
+        self.commit()
+        self.refresh()
+        self.render()
+
+    def remove(self, name):
+        self.edit.areas = [a for a in self.edit.areas if a.id != name]
+        if self.selected == name:
+            self.selected = "insect"
+        self.commit()
+        self.refresh()
+        self.render()
+
+    def pick_eye(self, x, y):
+        eyes, r = self.edit.eyes, self.edit.eye_size
+        shape = self.live[2].shape
+        hit = next((e for e in eyes if np.hypot(e[0] - x, (e[1] - y) * shape[0] / shape[1]) < r), None)
+        self.edit.eyes = [e for e in eyes if e is not hit] if hit else eyes + [(x, y)]
+        self.commit()
+        self.refresh_canvas()
+        self.render()
+
+    def set_eye_size(self, v):
+        self.edit.eye_size = v / 1000
+        self.refresh_canvas()
+        self.render()
+
+    def set_rect(self, rect):
+        self.edit.geometry.rect = tuple(rect)
+        self.commit()
+
+    def turned(self):
+        h, w = self.live[2].shape
+        return edits.turned_size((w, h), self.edit.geometry)
+
+    def set_ratio(self, i):
+        g, (w, h) = self.edit.geometry, self.turned()
+        g.ratio = RATIOS[i][0]
+        value = self.ratio_value()
+        if value:
+            g.rect = edits.shrink_to_fit(edits.with_ratio(g.rect, value, (w, h)), g.angle, (w, h))
+        self.commit()
+        self.refresh_canvas()
+
+    def ratio_value(self):
+        key, (w, h) = self.edit.geometry.ratio, self.turned()
+        if key == "free":
+            return None
+        if key == "original":
+            return w / h
+        a, b = map(int, key.split(":"))
+        return a / b
+
+    def set_angle(self, v):
+        g = self.edit.geometry
+        g.angle = v / 10
+        g.rect = edits.shrink_to_fit(g.rect, g.angle, self.turned())
+        self.refresh_canvas()
+
+    def reshape(self, change):
+        g = self.edit.geometry
+        change(g)
+        if change is edits.turn_right and g.ratio not in ("free", "original"):
+            g.ratio = "free"
+        self.commit()
+        self.refresh()
+
+    def reset_crop(self, whole):
+        g = edits.Geometry() if whole else edits.Geometry(tuple(self.shot.suggest(self.look)), ratio="free")
+        self.edit.geometry = g
+        self.commit()
+        self.refresh()
+
+    # ---- painted areas
+
+    def start_paint(self, name):
+        if name is None:
+            n = 1 + max([int(a.id[1:]) for a in self.edit.areas if a.manual], default=0)
+            self.painting = edits.Area(f"m{n}", f"אזור {n}")
+            self.painting.values["light"] = 25
+        else:
+            self.painting = copy.deepcopy(self.edit.area(name))
+        self.paint_title.setText("סימון אזור חדש" if name is None else self.painting.name)
+        self.pen_soft.set(self.painting.soft * 1000)
+        self.pen_mode.button(0).setChecked(True)
+        self.refresh()
+
+    def add_stroke(self, stroke):
+        if self.painting:
+            self.painting.strokes.append(stroke)
+        else:
+            self.fix_strokes.append(stroke)
+        self.refresh_canvas()
+        self.refresh_buttons()
+
+    def undo_stroke(self):
+        if self.painting and self.painting.strokes:
+            self.painting.strokes.pop()
+            self.refresh_canvas()
+            self.refresh_buttons()
+
+    def set_soft(self, v):
+        if self.painting:
+            self.painting.soft = v / 1000
+            self.refresh_canvas()
+
+    def finish_paint(self, keep):
+        area, self.painting = self.painting, None
+        if keep and area.strokes:
+            if any(a.id == area.id for a in self.edit.areas):
+                self.edit.areas = [area if a.id == area.id else a for a in self.edit.areas]
+            else:
+                self.edit.areas.append(area)
+            self.selected = area.id
+            self.commit()
+        self.refresh()
+        self.render()
+
+    # ---- the insect's outline
+
+    def apply_fix(self):
+        if self.fix_strokes != self.shot.fix:
+            self.fix_wanted.emit(list(self.fix_strokes))
+
+    def undo_fix(self):
+        if self.fix_strokes and not self.busy:
+            self.fix_strokes.pop()
+            self.refresh_canvas()
+            self.refresh_buttons()
+
+    def reset_fix(self):
+        self.fix_strokes = []
+        self.apply_fix()
+        self.refresh_canvas()
+        self.refresh_buttons()
+
+    def set_busy(self, busy, text=""):
+        self.busy = busy
+        self.status.setText(text)
+        self.refresh_buttons()
+
+    # ---- showing
+
+    def open_tab(self, i):
+        self.tab, self.painting = i, None
+        self.eye_pick.setChecked(False)
+        self.refresh()
+
+    def compare(self, on):
+        self.comparing = on
+        self.refresh_canvas()
+
+    def render(self):
+        """Compose off the window's thread; while one runs, only the newest request waits."""
+        if self.running:
+            self.stale = True
+            return
+        self.number += 1
+        job = _Compose(self.number, self.small, copy.deepcopy(self.edit))
+        self.running, self.stale = job, False
+        job.done.ready.connect(self._rendered)
+        self.pool.start(job)
+
+    def _rendered(self, number, rgb):
+        self.running = None
+        if self.shot and rgb.shape[:2] == self.small[2].shape:
+            self.full = rgb
+            self.refresh_canvas()
+        if self.stale:
+            self.render()
+
+    def refresh(self):
+        if self.edit is None:
+            return
+        self.pages.setCurrentIndex(3 if self.painting else self.tab)
+        self.tabs.button(self.tab).setChecked(True)
+        for b in self.tabs.buttons():
+            b.setEnabled(not self.painting)
+        self.refresh_rows()
+        area = self.current()
+        for key, s in self.sliders.items():
+            s.set(area.values[key])
+        self.eye_row.setVisible(self.selected == "eye")
+        self.eye_size.set(self.edit.eye_size * 1000)
+        self.repaint_button.setVisible(area.manual)
+        g = self.edit.geometry
+        self.angle.set(g.angle * 10)
+        self.ratios.button([k for k, _ in RATIOS].index(g.ratio)).setChecked(True)
+        self.refresh_history()
+        self.refresh_buttons()
+        self.refresh_canvas()
+
+    def refresh_history(self):
+        self.undo_button.setEnabled(bool(self.past) or bool(self.painting) or self.tab == 2)
+        self.redo_button.setEnabled(bool(self.future) and not self.painting and self.tab != 2)
+
+    def refresh_buttons(self):
+        self.save_button.setEnabled(not self.painting and not self.busy)
+        self.pen_done.setEnabled(bool(self.painting and self.painting.strokes))
+        self.pen_undo.setEnabled(bool(self.painting and self.painting.strokes))
+        self.fix_undo.setEnabled(bool(self.fix_strokes) and not self.busy)
+        self.fix_apply.setEnabled(bool(self.shot) and self.fix_strokes != self.shot.fix and not self.busy)
+        self.fix_reset.setEnabled(bool(self.shot and self.shot.fix or self.fix_strokes) and not self.busy)
+
+    def refresh_rows(self):
+        while self.rows.count():
+            old = self.rows.takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
+        for a in self.edit.areas:
+            on = a.id == self.selected
+            row = QFrame()
+            row.setStyleSheet(f"QFrame {{ background: {YELLOW if on else '#333333'}; border-radius: 6px; }}"
+                              f"QPushButton {{ border: 0; background: transparent; padding: 8px; color: {'#1c1c1c' if on else '#ededed' if a.on else '#a8a8a8'}; }}"
+                              "QPushButton:hover { background: rgba(255,255,255,40); } QPushButton:focus { border: 1px solid white; }")
+            line = QHBoxLayout(row)
+            line.setContentsMargins(6, 1, 2, 1)
+            line.setSpacing(0)
+            used = any(a.values.values())
+            name = button(a.name + (" •" if used else ""), act=lambda k=a.id: self.choose(k))
+            name.setStyleSheet("text-align: right; font-size: 16px;" + ("font-weight: 600;" if on else ""))
+            line.addWidget(name, 1)
+            dark = "#1c1c1c" if on else "#ededed"
+            eye = button("", tip="כיבוי האזור" if a.on else "הפעלת האזור", act=lambda k=a.id: self.toggle(k))
+            eye.setIcon(icon("eye" if a.on else "hidden", dark))
+            line.addWidget(eye)
+            if a.manual:
+                bin_ = button("", tip="מחיקת האזור", act=lambda k=a.id: self.remove(k))
+                bin_.setIcon(icon("delete", dark))
+                line.addWidget(bin_)
+            self.rows.addWidget(row)
+
+    def refresh_canvas(self):
+        if self.edit is None or self.small is None:
+            return
+        c, g = self.canvas, self.edit.geometry
+        c.under = None
+        source = self.full
+        if self.comparing:
+            h, w = self.small[2].shape
+            source = cv2.resize(self.shot.original, (w, h), interpolation=cv2.INTER_AREA)
+        if self.painting:
+            c.set_mode("paint")
+            c.brush, c.erase = self.pen_size.slider.value() / 1000, self.pen_mode.checkedId() == 1
+            c.show_picture(pixmap(source))
+            c.under = self._tint(edits.paint(self.painting.strokes, self.small[2].shape[::-1], self.painting.soft))
+        elif self.tab == 2:
+            c.set_mode("paint")
+            c.brush, c.erase = self.fix_size.slider.value() / 1000, self.fix_mode.checkedId() == 1
+            c.show_picture(pixmap(source))
+            if not self.comparing:
+                m = self.small[2].astype(np.float32) / 255
+                new = self.fix_strokes[len(self.shot.fix):] if self.fix_strokes[:len(self.shot.fix)] == self.shot.fix else self.fix_strokes
+                size = m.shape[::-1]
+                add = edits.paint(new, size)
+                off = edits.paint([edits.Stroke(s.points, s.size, not s.erase) for s in new], size)
+                c.under = self._tint(np.maximum(m * (1 - off), add))
+        elif self.tab == 1:
+            c.set_mode("crop")
+            c.rect, c.angle, c.shape_size, c.ratio = g.rect, g.angle, self.turned(), self.ratio_value()
+            c.show_picture(pixmap(edits.straighten(source, g)))
+        elif self.selected == "eye" and self.eye_pick.isChecked():
+            c.set_mode("pick")
+            c.marks, c.mark_size = self.edit.eyes, self.edit.eye_size
+            c.show_picture(pixmap(source))
+        else:
+            c.set_mode("view")
+            c.show_picture(pixmap(edits.place(source, g)))
+        self.fit_button.setEnabled(c.mode != "crop")
+        c.update()
+
+    @staticmethod
+    def _tint(mask):
+        h, w = mask.shape
+        rgba = np.zeros((h, w, 4), np.uint8)
+        rgba[..., 0], rgba[..., 1], rgba[..., 2] = 255, 50, 50
+        rgba[..., 3] = (np.clip(mask, 0, 1) * 125).astype(np.uint8)
+        return QPixmap.fromImage(QImage(rgba.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy())

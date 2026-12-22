@@ -5,10 +5,11 @@ from pathlib import Path
 
 import numpy as np
 
-from . import files, looks, subject
-from .tools import cut, fit
+from . import edits, files, looks, subject
+from .tools import fit
 
 WORK_WIDTH = 1800
+VIEW_WIDTH = 1500
 
 
 class Session:
@@ -24,15 +25,33 @@ class Session:
         step("found", self)
         self.facing = 0
         self.eye = None
-        self.refine()
+        self.fix = None
+        self.refine([])
 
-    def refine(self, add=None, remove=None):
-        """Recompute the insect's edge, with optional painted corrections."""
+    @property
+    def size(self):
+        return self.full.shape[1::-1]
+
+    def refine(self, fix):
+        """Recompute the insect's edge. fix: strokes that add to the insect (erase=False) or take away (True)."""
+        if fix == self.fix:
+            return
+        size = self.small.shape[1::-1]
+        add = remove = None
+        if fix:
+            # later strokes win over earlier ones
+            add = (edits.paint(fix, size) > .5).astype(np.uint8)
+            remove = (edits.paint([edits.Stroke(s.points, s.size, not s.erase) for s in fix], size) > .5).astype(np.uint8)
+            if add.any():
+                add = subject.grow(self.small, self.mask, add, remove)
         self.alpha, self.f, self.b = subject.refine(self.small, self.mask, add, remove)
         self.focus = subject.focus_map(self.small, self.alpha)
         self.stats = looks.measure(self.f, self.alpha)
+        base = self.mask if not fix else self.alpha
+        self.frame = looks.bounds(subject.reach(self.small, self.alpha, np.minimum(base, 1)).astype(np.float32))
         if self.eye is None:
             self.eye = subject.guess_eye(self.focus, self.alpha)
+        self.fix = list(fix)
         self._layers = None
 
     @property
@@ -40,31 +59,50 @@ class Session:
         return bool((self.alpha > .9).mean() > .002)
 
     def crop(self, look):
-        return looks.crop_box(self.full.shape[1::-1], self.stats.box, looks.LOOKS[look], self.eye, self.facing)
+        return looks.crop_box(self.size, self.frame, looks.LOOKS[look], self.eye, self.facing)
 
-    def preview(self, look, cropped=True):
-        out = looks.render(self.alpha, self.f, self.b, self.focus, looks.LOOKS[look], self.stats)
-        return cut(out, self.crop(look)) if cropped else out
+    def view_layers(self, look):
+        """(insect, background) small enough for the window, uint8."""
+        s = looks.render_layers(self.alpha, self.f, self.b, self.focus, looks.LOOKS[look], self.stats)
+        return tuple(fit(x, self.view_size) for x in s)
 
-    def render_full(self, look, dtype=np.uint8, cropped=True, progress=None):
+    @property
+    def view_size(self):
+        h, w = self.alpha.shape
+        k = min(1, VIEW_WIDTH / w)
+        return round(w * k), round(h * k)
+
+    def view_alpha(self):
+        return (np.clip(fit(self.alpha, self.view_size), 0, 1) * 255 + .5).astype(np.uint8)
+
+    def preview(self, look, cropped=True, edit=None):
+        g = edit.geometry if edit else edits.Geometry(self.crop(look) if cropped else (0, 0, 1, 1))
+        return edits.place(edits.compose(*self.view_layers(look), self.view_alpha(), edit), g)
+
+    def render_full(self, look, dtype=np.uint8, cropped=True, progress=None, edit=None):
         if self._layers is None:
             a, f, b = subject.upscale_layers(self.full, self.alpha, self.f, self.b)
-            self._layers = a, f, b, np.clip(fit(self.focus, self.full.shape[1::-1]), 0, 1)
+            self._layers = a, f, b, np.clip(fit(self.focus, self.size), 0, 1)
         a, f, b, focus = self._layers
-        box = self.crop(look) if cropped else (0, 0, 1, 1)
-        h = len(a)
-        rows = round(box[1] * h), round((box[1] + box[3]) * h)
-        out = looks.render(a, f, b, focus, looks.LOOKS[look], self.stats, dtype, rows, progress)
-        return cut(out, (box[0], 0, box[2], 1))
+        h, w = a.shape
+        g = edit.geometry if edit else edits.Geometry(self.crop(look) if cropped else (0, 0, 1, 1))
+        rows = 0, h
+        plain = not (g.flip or g.quarter or g.angle)
+        if plain:  # skip rows that will be cropped away
+            top = round(g.rect[1] * h)
+            rows = top, min(top + round(g.rect[3] * h), h)
+        tune = edits.Tuner(edit, w, h) if edit and edit.changed else None
+        out = looks.render(a, f, b, focus, looks.LOOKS[look], self.stats, dtype, rows, progress, tune)
+        return edits.place(out, edits.Geometry((g.rect[0], 0, g.rect[2], 1)) if plain else g)
 
     def export(self, look, folder, kind="jpg", cropped=True, progress=None):
         name = f"{self.path.stem} - {looks.LOOKS[look].name}.{kind}"
         return self.export_to(look, Path(folder) / name, cropped, progress)
 
-    def export_to(self, look, target, cropped=True, progress=None):
+    def export_to(self, look, target, cropped=True, progress=None, edit=None):
         target = Path(target)
         dtype = np.uint16 if target.suffix.lower() in {".tif", ".tiff"} else np.uint8
-        return files.save(target, self.render_full(look, dtype, cropped, progress), self.exif)
+        return files.save(target, self.render_full(look, dtype, cropped, progress, edit), self.exif)
 
 
 def edit_file(path, folder, kind="jpg", eye=None, facing=0, cropped=True):

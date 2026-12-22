@@ -1,3 +1,4 @@
+import copy
 import os
 import time
 
@@ -12,7 +13,7 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
 from macro_editor import app as gui
-from macro_editor import engine, files, subject
+from macro_editor import edits, engine, files, subject
 
 
 def oval(rgb, progress=None):
@@ -66,13 +67,13 @@ def test_open_choose_and_save(window, tmp_path):
     window.add([shot(tmp_path / "א.jpg"), shot(tmp_path / "ב.jpg")])
     one = window.shot()
     window.wait(lambda: len(one.views) == 4 and not one.busy)
-    before = window.view(one, "closeup").copy()
-    window.move_eye(.3, .3)
-    assert not np.array_equal(before, window.view(one, "closeup"))
+    before = one.suggest("closeup")
+    window.move_eye(.2, .2)
+    assert before != one.suggest("closeup")
     window.choose_look("closeup")
     window.list.setCurrentRow(1)      # switch away before the second photo is ready, and back
     window.list.setCurrentRow(0)
-    assert one.look == "closeup" and one.eye == (.3, .3)
+    assert one.look == "closeup" and one.eye == (.2, .2)
     window.save_as(one, tmp_path / "out" / "x.jpg")
     window.wait(lambda: not window.saving)
     with Image.open(tmp_path / "out" / "x.jpg") as im:
@@ -132,3 +133,67 @@ def test_engine_crash_is_reported_and_the_next_try_works(window, tmp_path, monke
     window.wait(lambda: len(window.shots[1].views) == 4)
     window.list.setCurrentRow(0)
     window.wait(lambda: len(window.shots[0].views) == 4)
+
+
+def test_manual_editing_reaches_the_saved_file(window, tmp_path):
+    window.add([shot(tmp_path / "a.jpg")])
+    one, ed = window.shot(), window.editor
+    window.wait(lambda: len(one.views) == 4 and not one.busy)
+    window.open_editor()
+    assert window.pages.currentIndex() == 2
+    ed.choose("background")
+    ed.sliders["light"].slider.setValue(-90)
+    ed.commit()
+    ed.start_paint(None)
+    ed.add_stroke(edits.Stroke([(.1, .1), (.2, .1)], .1))
+    ed.finish_paint(True)
+    ed.open_tab(1)
+    ed.set_ratio(2)
+    ed.reshape(edits.turn_right)
+    window.wait(lambda: not ed.running)
+    assert [a.name for a in one.edits["natural"].areas][-1] == "אזור 1"
+    window.save_as(one, tmp_path / "out.jpg")
+    window.wait(lambda: not window.saving)
+    window.close_editor()
+    assert window.cards["natural"].edited and not window.cards["drama"].edited
+    with Image.open(tmp_path / "out.jpg") as im:
+        assert im.width == im.height
+        assert np.asarray(im).mean() < 110
+
+
+def test_undo_and_redo(window, tmp_path):
+    window.add([shot(tmp_path / "a.jpg")])
+    one, ed = window.shot(), window.editor
+    window.wait(lambda: len(one.views) == 4 and not one.busy)
+    window.open_editor()
+    start = copy.deepcopy(ed.edit)
+    ed.sliders["color"].slider.setValue(40)
+    ed.commit()
+    ed.set_ratio(2)
+    done = copy.deepcopy(ed.edit)
+    ed.undo()
+    ed.undo()
+    assert ed.edit == start and one.edits["natural"] is ed.edit
+    ed.redo()
+    ed.redo()
+    assert ed.edit == done
+    ed.undo()
+    ed.undo()
+    window.close_editor()
+    assert "natural" not in one.edits
+
+
+def test_fixing_the_outline_updates_all_versions(window, tmp_path):
+    window.add([shot(tmp_path / "a.jpg")])
+    one, ed = window.shot(), window.editor
+    window.wait(lambda: len(one.views) == 4 and not one.busy)
+    window.open_editor()
+    before = one.alpha.copy()
+    ed.open_tab(2)
+    ed.add_stroke(edits.Stroke([(.1, .1), (.15, .1)], .06))
+    ed.apply_fix()
+    assert ed.busy
+    window.wait(lambda: len(one.views) == 4 and not one.busy)
+    h, w = before.shape
+    assert before[int(.1 * h), int(.12 * w)] < 10 and one.alpha[int(.1 * h), int(.12 * w)] > 200
+    assert not ed.busy and np.array_equal(ed.live[2], one.alpha)

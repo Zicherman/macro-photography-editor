@@ -23,16 +23,16 @@ class Look:
     sharpen: float
     vignette: float
     soften: float       # calmer background
-    aspect: float
-    margin: float       # room round the insect
-    tight: float = 0    # portrait round the eye; share of the insect's height
+    room: float         # space kept round the insect, as a share of its size; 0 = the photo is not cropped
+    least: float = 1.   # never crop narrower than this share of the photo
+    portrait: bool = False  # an upright crop round the head
 
 
 LOOKS = {
-    "natural": Look("טבעי", .10, .93, .10, .95, .10, .45, .8, .10, .25, 1.5, .22),
-    "drama": Look("דרמטי", .14, .40, .10, .62, .24, .75, 1.0, .30, .5, 1.5, .12),
-    "rich": Look("צבע עשיר", .15, .92, .45, 1.38, .28, .65, .9, .15, .35, 1.25, .12),
-    "closeup": Look("תקריב", .13, .74, .15, .85, .16, .95, 1.2, 0, .5, .8, 0, .55),
+    "natural": Look("טבעי", .10, .93, .10, .95, .10, .45, .8, .10, .25, 0),
+    "drama": Look("דרמטי", .14, .40, .10, .62, .24, .75, 1.0, .30, .5, .55, .68),
+    "rich": Look("צבע עשיר", .15, .92, .45, 1.38, .28, .65, .9, .15, .35, .8, .8),
+    "closeup": Look("תקריב", .13, .74, .15, .85, .16, .95, 1.2, 0, .5, 0, .5, True),
 }
 
 
@@ -107,7 +107,15 @@ def backdrop(bg, p: Look, s: Stats, k, top, height, width):
     return _rgb(light, a * c, b * c)
 
 
-def render(alpha, f, b, focus, p: Look, s: Stats, dtype=np.uint8, rows=None, progress=None):
+def render_layers(alpha, f, b, focus, p: Look, s: Stats):
+    """The finished insect and background, still apart, as uint8."""
+    h, w = alpha.shape
+    k = w / REF
+    x = insect(f, focus, p, s, k), backdrop(b, p, s, k, 0, h, w)
+    return tuple((v * 255 + .5).astype(np.uint8) for v in x)
+
+
+def render(alpha, f, b, focus, p: Look, s: Stats, dtype=np.uint8, rows=None, progress=None, tune=None):
     """Edit the layers. Works in strips, so memory stays low on 32-megapixel files."""
     height, width = alpha.shape
     k = width / REF
@@ -119,35 +127,52 @@ def render(alpha, f, b, focus, p: Look, s: Stats, dtype=np.uint8, rows=None, pro
         end = min(y + step, y1)
         a, z = max(y - pad, 0), min(end + pad, height)
         m = alpha[a:z, :, None]
-        res = backdrop(b[a:z], p, s, k, a, height, width) * (1 - m)
+        back = backdrop(b[a:z], p, s, k, a, height, width)
+        res = (tune(back, "background", a) if tune else back) * (1 - m)
         if m.any():
-            res = res + insect(f[a:z], focus[a:z], p, s, k) * m
+            front = insect(f[a:z], focus[a:z], p, s, k)
+            res = res + (tune(front, "insect", a) if tune else front) * m
         out[y - y0:end - y0] = (np.clip(res[y - a:end - a], 0, 1) * top_value + .5).astype(dtype)
         if progress:
             progress((end - y0) / (y1 - y0))
     return out
 
 
-def crop_box(size, box, p: Look, eye, facing=0):
-    """Crop as shares of the photo (x, y, w, h). facing: -1 left, 1 right, 0 towards the camera."""
+def crop_box(size, frame, p: Look, eye, facing=0):
+    """Suggested crop as shares of the photo (x, y, w, h).
+
+    frame: everything that belongs to the insect, antennae included. facing: -1 left, 1 right, 0 to the camera."""
     w, h = size
-    x, y, bw, bh = box[0] * w, box[1] * h, box[2] * w, box[3] * h
-    if p.tight:
-        ch = min(h, max(bh * p.tight, h * .42))
-        cw = ch * p.aspect
+    x, y, bw, bh = frame[0] * w, frame[1] * h, frame[2] * w, frame[3] * h
+    if not p.room and not p.portrait:
+        return 0., 0., 1., 1.
+    if p.portrait:
+        aspect = .8
+        ch = float(np.clip(bh * .75, h * p.least, h))
+        cw = ch * aspect
         if cw > w:
-            cw, ch = w, w / p.aspect
-        cx, cy = eye[0] * w + facing * cw * .12, eye[1] * h + ch * .10
+            cw, ch = w, w / aspect
+        l = eye[0] * w - cw / 2 + facing * cw * .12
+        t = eye[1] * h - ch * .42
+        # cut hard or not at all: when only a little sticks out, take it in
+        edges = [l, t, l + cw, t + ch]
+        body, pad = (x, y, x + bw, y + bh), .04 * ch
+        for i, (edge, end) in enumerate(zip(edges, body)):
+            out = (edge - end) if i < 2 else (end - edge)
+            if 0 < out + pad < .35 * ch:
+                edges[i] = end - pad if i < 2 else end + pad
+        l, t, rgt, b = edges
+        cw, ch, cx, cy = rgt - l, b - t, (l + rgt) / 2, (t + b) / 2
+        cw, ch = max(cw, ch * aspect), max(ch, cw / aspect)
     else:
-        room = p.margin
-        left = x if x > .003 * w else 0
-        right = x + bw < .997 * w
-        x0 = x - (left > 0) * bw * room * (1 + (facing < 0) * 1.2)
-        x1 = x + bw + right * bw * room * (1 + (facing > 0) * 1.2)
-        y0 = y - (y > .003 * h) * bh * room
-        y1 = y + bh + (y + bh < .997 * h) * bh * room
-        cw = min(max(x1 - x0, (y1 - y0) * p.aspect), w, h * p.aspect)
-        ch = cw / p.aspect
+        aspect = w / h
+        room = p.room * max(bw, bh)
+        x0, x1 = x - room * (1 + .5 * (facing < 0)), x + bw + room * (1 + .5 * (facing > 0))
+        y0, y1 = y - room, y + bh + room
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    l, t = np.clip(cx - cw / 2, 0, w - cw), np.clip(cy - ch / 2, 0, h - ch)
+        cw = max(x1 - x0, (y1 - y0) * aspect, w * p.least)
+        ch = cw / aspect
+    k = min(1, w / cw, h / ch)
+    cw, ch = cw * k, ch * k
+    l, t = max(min(cx - cw / 2, w - cw), 0), max(min(cy - ch / 2, h - ch), 0)
     return float(l / w), float(t / h), float(cw / w), float(ch / h)

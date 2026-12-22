@@ -41,14 +41,17 @@ def worker(pipe):
             if session is None or session.path != path:
                 session = None  # free the previous photo first
                 session = Session(path, lambda name, s: report(name, s.small if name == "opened" else None))
+            if args["fix"] != session.fix:
+                report("fixing")
+                session.refine(args["fix"])
             if kind == "analyse":
-                report("eye", (session.eye, session.found_insect, session.stats.box))
+                report("eye", (session.eye, session.found_insect, session.frame, session.view_alpha()))
                 for look in LOOKS:
-                    report("view", (look, session.preview(look, cropped=False)))
+                    report("view", (look, session.view_layers(look)))
                 result = None
             else:
-                session.eye, session.facing = args["eye"], args["facing"]
-                result = session.export_to(args["look"], args["target"], progress=lambda x: report("save", int(x * 100)))
+                result = session.export_to(args["look"], args["target"], edit=args["edit"],
+                                           progress=lambda x: report("save", int(x * 100)))
             pipe.send(("done", task, result, None))
         except (BrokenPipeError, ConnectionError):
             return
