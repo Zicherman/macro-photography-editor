@@ -47,6 +47,7 @@ class Session:
                 add = subject.grow(self.small, self.mask, add, remove)
         self.alpha, self.f, self.b = subject.refine(self.small, self.mask, add, remove)
         self.focus = subject.focus_map(self.small, self.alpha)
+        self.wide = np.maximum(self.focus, subject.focus_map(self.small, np.ones_like(self.alpha), self.alpha))
         self.stats = looks.measure(self.f, self.alpha)
         base = self.mask if not fix else self.alpha
         self.frame = looks.bounds(subject.reach(self.small, self.alpha, np.minimum(base, 1)).astype(np.float32))
@@ -79,11 +80,21 @@ class Session:
     def view_alpha(self):
         return (np.clip(fit(self.alpha, self.view_size), 0, 1) * 255 + .5).astype(np.uint8)
 
-    def sharp_layers(self, look):
-        """(insect, background, alpha, original) with the fine detail, for the version open in the editor. uint8."""
+    def _sharp_photo(self):
         w, h = self.size
         k = min(1, SHARP_WIDTH / w)
-        photo = np.clip(fit(self.full, (round(w * k), round(h * k))), 0, 1)
+        return np.clip(fit(self.full, (round(w * k), round(h * k))), 0, 1)
+
+    def extra_layers(self, look):
+        """The whole photo with the insect's look and with the background's, for copied areas: (window size, fine)."""
+        def both(photo):
+            wide = np.clip(fit(self.wide, photo.shape[1::-1]), 0, 1)
+            return looks.render_layers(wide, photo, photo, wide, looks.LOOKS[look], self.stats)
+        return tuple(fit(x, self.view_size) for x in both(self.small)), both(self._sharp_photo())
+
+    def sharp_layers(self, look):
+        """(insect, background, alpha, original) with the fine detail, for the version open in the editor. uint8."""
+        photo = self._sharp_photo()
         a, f, b = subject.upscale_layers(photo, self.alpha, self.f, self.b)
         focus = np.clip(fit(self.focus, a.shape[::-1]), 0, 1)
         layers = looks.render_layers(a, f, b, focus, looks.LOOKS[look], self.stats)
@@ -96,8 +107,8 @@ class Session:
     def render_full(self, look, dtype=np.uint8, cropped=True, progress=None, edit=None, spots=()):
         if self._layers is None:
             a, f, b = subject.upscale_layers(self.full, self.alpha, self.f, self.b)
-            self._layers = a, f, b, np.clip(fit(self.focus, self.size), 0, 1)
-        a, f, b, focus = self._layers
+            self._layers = a, f, b, *(np.clip(fit(x, self.size), 0, 1) for x in (self.focus, self.wide))
+        a, f, b, focus, wide = self._layers
         h, w = a.shape
         g = edit.geometry if edit else edits.Geometry(self.crop(look) if cropped else (0, 0, 1, 1))
         rows = 0, h
@@ -106,7 +117,7 @@ class Session:
             top = round(g.rect[1] * h)
             rows = top, min(top + round(g.rect[3] * h), h)
         tune = edits.Tuner(edit, w, h) if edit and edit.changed else None
-        out = looks.render(a, f, b, focus, looks.LOOKS[look], self.stats, dtype, rows, progress, tune)
+        out = looks.render(a, f, b, focus, looks.LOOKS[look], self.stats, dtype, rows, progress, tune, wide)
         out = edits.heal(out, spots)
         return edits.place(out, edits.Geometry((g.rect[0], 0, g.rect[2], 1)) if plain else g)
 

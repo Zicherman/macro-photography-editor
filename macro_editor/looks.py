@@ -130,8 +130,8 @@ def render_layers(alpha, f, b, focus, p: Look, s: Stats):
     return out
 
 
-def render(alpha, f, b, focus, p: Look, s: Stats, dtype=np.uint8, rows=None, progress=None, tune=None):
-    """Edit the layers. Works in strips, so memory stays low on 32-megapixel files."""
+def render(alpha, f, b, focus, p: Look, s: Stats, dtype=np.uint8, rows=None, progress=None, tune=None, wide=None):
+    """Edit the layers. wide: the focus of the whole photo, for copied areas. Works in strips, so memory stays low on 32-megapixel files."""
     height, width = alpha.shape
     k = width / REF
     y0, y1 = rows or (0, height)
@@ -143,10 +143,14 @@ def render(alpha, f, b, focus, p: Look, s: Stats, dtype=np.uint8, rows=None, pro
         a, z = max(y - pad, 0), min(end + pad, height)
         m = alpha[a:z, :, None]
         back = backdrop(b[a:z], p, s, k, a, height, width)
-        res = (tune(back, "background", a) if tune else back) * (1 - m)
-        if m.any():
-            front = insect(f[a:z], focus[a:z], p, s, k)
-            res = res + (tune(front, "insect", a) if tune else front) * m
+        front = insect(f[a:z], focus[a:z], p, s, k) if m.any() else None
+        if tune:
+            def photo(base):
+                x = f[a:z] * m + b[a:z] * (1 - m)
+                return insect(x, wide[a:z], p, s, k) if base == "insect" else backdrop(x, p, s, k, a, height, width)
+            res = tune.blend(front, back, m, a, photo)
+        else:
+            res = back if front is None else back * (1 - m) + front * m
         out[y - y0:end - y0] = (np.clip(res[y - a:end - a], 0, 1) * top_value + .5).astype(dtype)
         if progress:
             progress((end - y0) / (y1 - y0))

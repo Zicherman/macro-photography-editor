@@ -85,6 +85,7 @@ class Shot:
         self.original = None    # pixels, small
         self.alpha = None       # where the insect is
         self.views = {}         # look -> (insect, background), small
+        self.extra = {}         # look -> the whole photo as (insect, background); only for versions with a copied area
         self.edits = {}         # look -> Edit, once it was opened for editing
         self.fix = []           # strokes that correct the insect's outline
         self.eye, self.facing = None, 0
@@ -104,7 +105,7 @@ class Shot:
     def forget(self):
         self.edits, self.fix, self.spots, self.pictures = {}, [], [], {}
         self.eye, self.eye_shape, self.eye_sure, self.facing, self.look = None, None, False, 0, "natural"
-        self.views, self.error = {}, None
+        self.views, self.extra, self.error = {}, {}, None
         self.remember()
 
     def suggest(self, look):
@@ -115,7 +116,7 @@ class Shot:
             return None
         if look not in self.pictures:
             e = self.edits.get(look)
-            whole = edits.compose(*self.views[look], self.alpha, e, self.spots)
+            whole = edits.compose(*self.views[look], self.alpha, e, self.spots, self.extra.get(look))
             self.pictures[look] = pixmap(edits.place(whole, e.geometry if e else edits.Geometry(self.suggest(look))))
         return self.pictures[look]
 
@@ -397,16 +398,38 @@ class Window(QMainWindow):
         elif self.pages.currentIndex() == 2 and shot is self.editor.shot and self.editor.sharp is None and not self.editor.sharp_failed:
             self.working = (self.engine.send("sharpen", path=shot.path, fix=shot.fix, look=self.editor.look), "sharpen", (shot, self.editor.look))
 
+        elif shot and not shot.error and self._needs_extra(shot):
+            look = self._needs_extra(shot)
+            self.working = (self.engine.send("extra", path=shot.path, fix=shot.fix, look=look), "extra", (shot, look))
+
+    def _needs_extra(self, shot):
+        """The version whose copied areas still wait for their looks. An open editor gets them in advance."""
+        ed = self.editor
+        if self.pages.currentIndex() == 2 and shot is ed.shot and ed.fine_extra is None and not ed.extra_failed:
+            return ed.look
+        return next((k for k, e in shot.edits.items() if e.copies and k not in shot.extra), None)
+
     def on_message(self, kind, task, a, b):
         if not self.working or self.working[0] != task:
             return
         _, job, shot = self.working
-        if job == "sharpen":
+        if job in ("sharpen", "extra"):
             if kind == "step":
                 return
             self.working = None
             here = self.pages.currentIndex() == 2 and shot[0] is self.editor.shot and shot[1] == self.editor.look and len(shot[0].views) == len(LOOKS)
-            if here and kind == "done":
+            if job == "extra":
+                if len(shot[0].views) == len(LOOKS):        # otherwise the outline changed meanwhile
+                    pair, fine = a if kind == "done" else (None, None)
+                    shot[0].extra[shot[1]] = pair
+                    shot[0].pictures.pop(shot[1], None)
+                    if here and pair:
+                        self.editor.load_extra(pair, fine)
+                    elif here:
+                        self.editor.extra_failed = True
+                    elif shot[0] is self.shot():
+                        self.refresh()
+            elif here and kind == "done":
                 self.editor.load_sharp(a)
             elif here:
                 self.editor.sharp_failed = True     # the smaller picture stays; do not ask again and again
@@ -542,7 +565,7 @@ class Window(QMainWindow):
 
     def fix_outline(self, strokes):
         shot = self.shot()
-        shot.fix, shot.views, shot.pictures = strokes, {}, {}
+        shot.fix, shot.views, shot.extra, shot.pictures = strokes, {}, {}, {}
         self.keep(shot)
         self.editor.set_busy(True, "מעדכן את הסימון של החרק")
         self.next_task()

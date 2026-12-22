@@ -24,6 +24,7 @@ class Canvas(QWidget):
     """Shows the photo. Wheel zooms; right or middle drag moves. Can paint, pick points, or edit a crop."""
     stroke_done = Signal(object)
     picked = Signal(float, float)
+    sampled = Signal(float, float)
     eye_moved = Signal()
     eye_settled = Signal()
     cropped = Signal(object)
@@ -34,7 +35,8 @@ class Canvas(QWidget):
         self.drawn, self.drawn_size = None, None
         self.zoom, self.shift = 1., QPointF(0, 0)
         self.brush, self.erase, self.ink = .03, False, QColor(255, 60, 60, 130)
-        self.points, self.under = [], None
+        self.points, self.under, self.sampling = [], None, False
+        self.can_sample = False
         self.eyes, self.eye_at, self.spots = [], 0, []
         self.rect, self.angle, self.ratio, self.shape_size = (0, 0, 1, 1), 0., None, (3, 2)
         self.grab_at, self.pan, self.cursor_at = None, None, None
@@ -68,7 +70,7 @@ class Canvas(QWidget):
         if mode != self.mode:
             self.mode, self.points, self.grab_at = mode, [], None
             self.fit()
-            self.setCursor(Qt.CursorShape.CrossCursor if mode in ("paint", "eye", "spot") else Qt.CursorShape.ArrowCursor)
+            self.setCursor(Qt.CursorShape.CrossCursor if mode in ("paint", "eye", "spot", "sample") else Qt.CursorShape.ArrowCursor)
 
     def show_picture(self, pic):
         self.pic, self.drawn = pic, None
@@ -127,7 +129,7 @@ class Canvas(QWidget):
         self._pen(p, a)
 
     def _pen(self, p, a):
-        if self.cursor_at is not None:
+        if self.cursor_at is not None and not self.sampling:
             p.setBrush(Qt.BrushStyle.NoBrush)
             for c, w in ((QColor(0, 0, 0, 160), 3), (QColor(255, 255, 255, 230), 1.2)):
                 p.setPen(QPen(c, w))
@@ -245,7 +247,11 @@ class Canvas(QWidget):
                 self.pan = e.position()
             return
         x, y = self.share(e.position())
-        if self.mode == "paint":
+        alt = self.mode == "paint" and self.can_sample and e.modifiers() & Qt.KeyboardModifier.AltModifier
+        if self.mode == "sample" or self.mode == "paint" and self.sampling or alt:
+            if 0 <= x <= 1 and 0 <= y <= 1:
+                self.sampled.emit(x, y)
+        elif self.mode == "paint":
             self.points = [(x, y)]
         elif self.mode == "eye":
             key = self._grab_eye(e.position())
@@ -353,9 +359,9 @@ class _Done(QObject):
 
 
 class _Compose(QRunnable):
-    def __init__(self, layers, edit, spots, sharp, stop):
+    def __init__(self, layers, edit, spots, extra, sharp, stop):
         super().__init__()
-        self.layers, self.args, self.sharp, self.stop, self.done = layers, (*layers, edit, spots), sharp, stop, _Done()
+        self.layers, self.args, self.sharp, self.stop, self.done = layers, (*layers, edit, spots, extra), sharp, stop, _Done()
         self.setAutoDelete(False)
 
     def run(self):
@@ -388,7 +394,7 @@ class AreaRow(QFrame):
         self.setFixedHeight(42)
 
     def show_area(self, area, selected):
-        state = area.name, area.on, selected, any(area.values.values())
+        state = area.name, area.on, selected, bool(area.base) or any(area.values.values())
         if state == self.shown:
             return
         self.shown = state
@@ -461,6 +467,8 @@ class Editor(QWidget):
         self.live = self.small = None
         self.sharp = self.sharp_original = None   # the same layers in fine detail; they arrive a moment later
         self.sharp_failed = False
+        self.extra, self.fine_extra, self.extra_failed = {}, None, False    # for areas that copy another place
+        self.sampling = False
         self.selected, self.tab, self.task, self.painting = "all", 0, None, None
         self.fix_strokes, self.busy = [], False
         self.past, self.future, self.saved = [], [], None
@@ -529,6 +537,7 @@ class Editor(QWidget):
         self.fit_button.clicked.connect(self.canvas.fit)
         self.canvas.stroke_done.connect(self.add_stroke)
         self.canvas.picked.connect(self.pick)
+        self.canvas.sampled.connect(self.take_sample)
         self.canvas.eye_moved.connect(self.eye_dragged)
         self.canvas.eye_settled.connect(self.commit)
         self.canvas.cropped.connect(self.set_rect)
@@ -557,6 +566,8 @@ class Editor(QWidget):
         self.rows.setSpacing(4)
         box.addLayout(self.rows)
         box.addWidget(button("סימון אזור חדש ביד", "add", act=lambda: self.start_paint(None)))
+        copier = button("מברשת העתקה", "dropper", tip="דוגמים מקום אחד בתמונה, ומציירים את העריכה שלו במקום אחר", act=self.start_copy)
+        box.addWidget(copier)
         self.eye_row = QWidget()
         eye = QVBoxLayout(self.eye_row)
         eye.setContentsMargins(0, 0, 0, 0)
@@ -571,6 +582,12 @@ class Editor(QWidget):
         box.addWidget(self.eye_row)
         self.repaint_button = button("המשך ציור האזור", "brush", act=lambda: self.start_paint(self.selected))
         box.addWidget(self.repaint_button)
+        self.copy_button = button("העתקה ממקום בתמונה", "dropper", check=True, act=lambda: self.set_sampling(self.copy_button.isChecked()))
+        self.copy_note = QLabel()
+        self.copy_note.setObjectName("quiet")
+        self.copy_note.setWordWrap(True)
+        box.addWidget(self.copy_button)
+        box.addWidget(self.copy_note)
         self.sliders = {}
         for key, name, low in SLIDERS:
             s = self.sliders[key] = Labeled(name, low, 100)
@@ -683,6 +700,13 @@ class Editor(QWidget):
         self.pen_soft.moved.connect(self.set_soft)
         box.addWidget(self.pen_size)
         box.addWidget(self.pen_soft)
+        self.pen_sample = button("העתקה ממקום בתמונה", "dropper", tip="אפשר גם Alt ולחיצה", check=True, act=lambda: self.set_sampling(self.pen_sample.isChecked()))
+        self.pen_note = QLabel()
+        self.pen_note.setObjectName("quiet")
+        self.pen_note.setWordWrap(True)
+        self.pen_snap = button("להיצמד לקצוות", "magnet", tip="בסיום, הסימון מצטמצם לחלק שציירו עליו", check=True, act=lambda: self.set_snap(self.pen_snap.isChecked()))
+        for x in (self.pen_sample, self.pen_note, self.pen_snap):
+            box.addWidget(x)
         self.pen_undo = button("ביטול הקו האחרון", "undo", act=self.undo_stroke)
         self.pen_done = button("סיום הסימון", "check", main=True, act=lambda: self.finish_paint(True))
         for b in (self.pen_undo, self.pen_done, button("יציאה בלי לשמור", "back", act=lambda: self.finish_paint(False))):
@@ -708,14 +732,27 @@ class Editor(QWidget):
         s = self.shot
         self.live = (*s.views[self.look], s.alpha)
         self.sharp = self.sharp_original = None
+        self.extra, self.fine_extra, self.extra_failed = {}, None, False
         self.sharp_failed = False
         k = min(1, LIVE_WIDTH / s.alpha.shape[1])
         size = round(s.alpha.shape[1] * k), round(s.alpha.shape[0] * k)
         self.small = tuple(cv2.resize(x, size, interpolation=cv2.INTER_AREA) for x in self.live)
-        self.full = edits.compose(*self.small, self.edit, self.shot.spots)
+        self._keep_extra(s.extra.get(self.look))
+        self.full = edits.compose(*self.small, self.edit, self.shot.spots, self.extra.get("small"))
         self.canvas.fit()
         self.refresh()
         self.render()
+
+    def _keep_extra(self, pair):
+        if pair:
+            self.extra = {"live": pair, "small": tuple(cv2.resize(x, self.small[2].shape[::-1], interpolation=cv2.INTER_AREA) for x in pair)}
+
+    def load_extra(self, pair, fine):
+        """The looks that copied areas need; until they come such an area only shows its slider values."""
+        self._keep_extra(pair)
+        self.fine_extra = fine
+        if self.edit.copies:
+            self.render()
 
     def load_sharp(self, layers):
         self.sharp, self.sharp_original = tuple(layers[:3]), layers[3]
@@ -775,13 +812,14 @@ class Editor(QWidget):
         self.refresh_rows()
 
     def reset_area(self):
+        self.current().base = ""
         self.current().values.update(dict.fromkeys(edits.KEYS, 0))
         self.commit()
         self.refresh()
         self.render()
 
     def choose(self, name):
-        self.selected = name
+        self.selected, self.sampling = name, False
         self.eye_pick.setChecked(name == "eye" and not self.edit.eyes_sure)  # a guess is shown for approval
         self.refresh()
 
@@ -908,7 +946,64 @@ class Editor(QWidget):
 
     # ---- painted areas
 
+    def start_copy(self):
+        self.start_paint(None)
+        self.set_sampling(True)
+
+    def set_sampling(self, on):
+        self.sampling = on
+        if not self.busy:
+            self.status.setText("לוחצים על המקום שממנו להעתיק." if on else "")
+        self.refresh()
+
+    def take_sample(self, x, y):
+        area = self.painting or self.current()
+        if not area.manual:
+            return
+        h, w = self.live[2].shape
+        inside = self.live[2][min(int(y * h), h - 1), min(int(x * w), w - 1)] / 255
+        if not area.base:
+            area.snap, area.soft = True, 0.      # another look needs a close outline; it can be turned off
+        area.base, values = edits.sample(self.edit, x, y, inside, area.id)
+        area.values.update(values)
+        area.on, self.sampling = True, False
+        if self.painting:
+            self.status.setText("הועתק. מציירים על החלק שצריך לקבל את אותה עריכה, ואז מסיימים." if not area.strokes else "הועתק. לחיצה על סיום הסימון מחילה את העריכה.")
+        else:
+            self.status.setText("הועתק.")
+            self.outline(area)
+            self.commit()
+        self.refresh()
+        self.render()
+
+    def set_snap(self, on):
+        if self.painting:
+            self.painting.snap = on
+            self.painting.soft = 0. if on else edits.Area("", "").soft
+            self.refresh()
+
+    def outline(self, area):
+        """Draw a snapped area in to the edges of the part it covers."""
+        area.shape = ""
+        if area.snap and area.strokes:
+            rgb = self.shot.original
+            size = rgb.shape[1::-1]
+            off = edits.paint([edits.Stroke(s.points, s.size, not s.erase) for s in area.strokes], size)
+            known = cv2.resize(self.live[2], size, interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255
+            m = subject.snap(rgb, edits.paint(area.strokes, size), off if any(s.erase for s in area.strokes) else None, known)
+            k = min(1, edits.MASK_WIDTH / size[0])
+            area.shape = edits.pack(cv2.resize(m, (round(size[0] * k), round(size[1] * k)), interpolation=cv2.INTER_AREA))
+
+    @staticmethod
+    def describe(area):
+        if not area.base:
+            return ""
+        names = {k: n for k, n, _ in SLIDERS}
+        parts = [f"{names[k]} \u200e{v:+d}" for k, v in area.values.items() if v]
+        return "עריכה כמו של " + {"insect": "החרק", "background": "הרקע"}[area.base] + ("" if not parts else ": " + ", ".join(parts))
+
     def start_paint(self, name):
+        self.sampling = False
         if name is None:
             n = 1 + max([int(a.id[1:]) for a in self.edit.areas if a.manual], default=0)
             self.painting = edits.Area(f"m{n}", f"אזור {n}")
@@ -917,6 +1012,7 @@ class Editor(QWidget):
             self.painting = copy.deepcopy(self.edit.area(name))
         self.paint_title.setText("סימון אזור חדש" if name is None else self.painting.name)
         self.pen_soft.set(self.painting.soft * 1000)
+        self.pen_snap.setChecked(self.painting.snap)
         self.pen_mode.button(0).setChecked(True)
         self.refresh()
 
@@ -941,7 +1037,10 @@ class Editor(QWidget):
 
     def finish_paint(self, keep):
         area, self.painting = self.painting, None
+        self.sampling = False
+        self.status.setText("")
         if keep and area.strokes:
+            self.outline(area)
             if any(a.id == area.id for a in self.edit.areas):
                 self.edit.areas = [area if a.id == area.id else a for a in self.edit.areas]
             else:
@@ -977,7 +1076,7 @@ class Editor(QWidget):
     # ---- showing
 
     def open_tab(self, i):
-        self.tab, self.painting = i, None
+        self.tab, self.painting, self.sampling = i, None, False
         self.eye_pick.setChecked(False)
         self.refresh()
 
@@ -997,11 +1096,12 @@ class Editor(QWidget):
         if self.running:
             self.calm.start()
         elif self.edit is not None:
-            self._start(self.sharp or self.live, True)
+            self._start(self.sharp or self.live, True)      # whatever is ready
 
     def _start(self, layers, sharp):
         self.stale = False
-        job = self.running = _Compose(layers, copy.deepcopy(self.edit), list(self.shot.spots), sharp, lambda: self.stale)
+        extra = self.fine_extra if layers is self.sharp else self.extra.get("small" if layers is self.small else "live")
+        job = self.running = _Compose(layers, copy.deepcopy(self.edit), list(self.shot.spots), extra, sharp, lambda: self.stale)
         job.done.ready.connect(self._rendered)
         self.pool.start(job)
 
@@ -1031,6 +1131,16 @@ class Editor(QWidget):
         self.eye_size.setEnabled(bool(self.edit.eyes))
         self.eye_drop.setEnabled(bool(self.edit.eyes))
         self.repaint_button.setVisible(area.manual)
+        self.copy_button.setVisible(area.manual)
+        self.copy_note.setVisible(bool(area.manual and area.base))
+        self.copy_note.setText(self.describe(area))
+        for b in (self.copy_button, self.pen_sample):
+            b.setChecked(self.sampling)
+        if self.painting:
+            self.pen_snap.setChecked(self.painting.snap)
+            self.pen_soft.set(self.painting.soft * 1000)
+            self.pen_note.setText(self.describe(self.painting))
+            self.pen_note.setVisible(bool(self.painting.base))
         g = self.edit.geometry
         self.angle.set(g.angle * 10)
         self.ratios.button([k for k, _ in RATIOS].index(g.ratio)).setChecked(True)
@@ -1072,6 +1182,7 @@ class Editor(QWidget):
             return
         c, g = self.canvas, self.edit.geometry
         c.under = None
+        c.sampling, c.can_sample = self.sampling, bool(self.painting)
         source = self.full
         if self.comparing:
             source = self.shot.original if self.sharp_original is None else self.sharp_original
@@ -1099,6 +1210,9 @@ class Editor(QWidget):
             c.set_mode("crop")
             c.rect, c.angle, c.shape_size, c.ratio = g.rect, g.angle, self.turned(), self.ratio_value()
             c.show_picture(edits.straighten(source, g))
+        elif self.sampling:
+            c.set_mode("sample")
+            c.show_picture(source)
         elif self.selected == "eye" and self.eye_pick.isChecked():
             c.set_mode("eye")
             c.eyes = self.edit.eyes

@@ -267,9 +267,9 @@ def test_strips_give_the_same_picture():
     for values in ({}, {"light": 30, "sharp": 40, "blur": 50, "warmth": 10}):
         e.areas[1].values.update(values)
         whole = edits.compose(front, back, alpha, e)
-        parts = edits.compose_strips(front, back, alpha, e, [], lambda: False)
+        parts = edits.compose_strips(front, back, alpha, e, [], None, lambda: False)
         assert np.abs(whole.astype(int) - parts).max() <= 2
-    assert edits.compose_strips(front, back, alpha, e, [], lambda: True) is None
+    assert edits.compose_strips(front, back, alpha, e, [], None, lambda: True) is None
 
 
 def test_edit_keeps_white_white_and_fine_detail():
@@ -284,3 +284,39 @@ def test_edit_keeps_white_white_and_fine_detail():
         a, b = (cv2.cvtColor(x.astype(np.float32), cv2.COLOR_RGB2LAB) for x in (photo, out))
         assert fine(b[..., 0]) > .9 * fine(a[..., 0]), name
         assert np.hypot(b[..., 1], b[..., 2]).mean() < 1.25 * np.hypot(a[..., 1], a[..., 2]).mean() + .3, name
+
+
+def test_copied_area_looks_like_the_place_it_came_from():
+    photo = np.full((400, 600, 3), 120, np.uint8)
+    front, back = np.full_like(photo, 170), np.full_like(photo, 60)
+    alpha = np.zeros((400, 600), np.uint8)
+    alpha[:, :250] = 255
+    e = edits.new_edit((0, 0, 1, 1), edits.Eye(.1, .5, .04, .03))
+    e.areas[1].values["light"] = 30
+    e.areas[3].values["light"] = -40
+    base, values = edits.sample(e, .3, .5, 1.)
+    assert (base, values["light"]) == ("insect", 30)
+    e.areas[2].values["light"] = 90
+    assert edits.sample(e, .1, .5, 1.)[1]["light"] == 100          # the eye, and never past the slider's end
+    leg = edits.Area("m1", "leg", values=dict(values), strokes=[edits.Stroke([(.7, .5)], .1)], soft=0, base=base)
+    e.areas.append(leg)
+    out = edits.compose(front, back, alpha, e, extra=(front, back))
+    assert np.array_equal(out[200, 420], out[200, 200]) and out[200, 420, 0] > out[200, 560, 0] + 60
+    parts = edits.compose_strips(front, back, alpha, e, [], (front, back), lambda: False)
+    assert np.abs(parts.astype(int) - out).max() <= 1
+    assert edits.sample(e, .7, .5, 0.) == (base, values)            # a copy of the copy
+    assert edits.sample(e, .9, .5, 0.)[0] == "background"
+
+
+def test_snap_finds_the_leg_under_a_rough_stroke():
+    rgb = np.full((600, 900, 3), 50, np.uint8)
+    leg = np.zeros((600, 900), np.uint8)
+    cv2.line(leg, (200, 100), (700, 450), 1, 14)
+    rgb[leg > 0] = 160
+    rgb = np.clip(cv2.GaussianBlur(rgb, (0, 0), 1) + np.random.default_rng(0).normal(0, 4, rgb.shape), 0, 255).astype(np.uint8)
+    stroke = edits.paint([edits.Stroke([(210 / 900, 107 / 600), (690 / 900, 443 / 600)], .05)], (900, 600))
+    got = subject.snap(rgb, stroke) > .5
+    want = (leg > 0) & (stroke > .5)
+    assert (got & want).sum() / (got | want).sum() > .85
+    flat = np.full_like(rgb, 90)
+    assert np.array_equal(subject.snap(flat, stroke), stroke)

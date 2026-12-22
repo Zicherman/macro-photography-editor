@@ -1,12 +1,14 @@
 """Manual editing: areas with their own settings, painted masks, crop, angle. Same result small and full size."""
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
 import cv2
 import numpy as np
 
-from .tools import blur, smooth
+from .tools import blur, fit, smooth
 
 KEYS = ("light", "contrast", "color", "warmth", "sharp", "blur")
 REF = 1800
@@ -47,10 +49,17 @@ class Area:
     values: dict = field(default_factory=lambda: dict.fromkeys(KEYS, 0))
     strokes: list = field(default_factory=list)   # painted areas only
     soft: float = .012
+    base: str = ""          # "insect" or "background": the area gets the look that this layer has in the version
+    snap: bool = False      # hold on to the edges of what was painted over
+    shape: str = ""         # the snapped mask, a PNG as text
 
     @property
     def manual(self):
         return self.id not in ("all", "insect", "eye", "background")
+
+    @property
+    def works(self):
+        return self.on and (bool(self.base) or any(self.values.values()))
 
 
 @dataclass
@@ -74,8 +83,12 @@ class Edit:
         return next((a for a in self.areas if a.id == name), self.areas[0])
 
     @property
+    def copies(self):
+        return any(a.on and a.base for a in self.areas)
+
+    @property
     def changed(self):
-        return any(a.on and any(a.values.values()) for a in self.areas)
+        return any(a.works for a in self.areas)
 
 
 def new_edit(rect, eye: Eye | None, sure=False) -> Edit:
@@ -100,6 +113,16 @@ def paint(strokes, size, soft=0.):
     return blur(m, soft * w) if soft * w > .4 else m
 
 
+def pack(mask) -> str:
+    """A 0..1 mask as text, so that it is saved with the edit."""
+    return base64.b64encode(cv2.imencode(".png", (np.clip(mask, 0, 1) * 255 + .5).astype(np.uint8))[1]).decode()
+
+
+@lru_cache(8)
+def _unpack(text):
+    return cv2.imdecode(np.frombuffer(base64.b64decode(text), np.uint8), cv2.IMREAD_GRAYSCALE).astype(np.float32) / 255
+
+
 def area_mask(area: Area, edit: Edit, size):
     w, h = size
     if area.id == "eye":
@@ -111,7 +134,32 @@ def area_mask(area: Area, edit: Edit, size):
             d = np.hypot((dx * c + dy * s) / max(e.rx * w, .5), (dy * c - dx * s) / max(e.ry * w, .5))
             m = np.maximum(m, 1 - smooth(.88, 1.12, d))
         return m.astype(np.float32)
+    if area.shape:
+        m = fit(_unpack(area.shape), size)
+        return blur(m, area.soft * w) if area.soft * w > .4 else m
     return paint(area.strokes, size, area.soft)
+
+
+def sample(edit: Edit, x, y, inside, skip=None):
+    """What the edit does at one place of the photo: (base, values). inside: how much of the insect is there.
+
+    "all" is left out, because it works on the new area anyway. skip: id of the area that will receive the copy."""
+    size = 600, 400
+    at = min(max(int(y * size[1]), 0), size[1] - 1), min(max(int(x * size[0]), 0), size[0] - 1)
+    total = dict.fromkeys(KEYS, 0.)
+    base = "insect" if inside > .5 else "background"
+    here = [(a, float(area_mask(a, edit, size)[at])) for a in edit.areas if a.manual and a.on and a.id != skip]
+    copy = next((a for a, m in reversed(here) if a.base and m > .5), None)     # a copy of a copy
+    if copy:
+        base, total = copy.base, dict(copy.values)
+    elif edit.area(base).on:
+        total = dict(edit.area(base).values)
+    if base == "insect" and not copy and edit.area("eye").on and edit.eyes and area_mask(edit.area("eye"), edit, size)[at] > .5:
+        total = {k: v + edit.area("eye").values[k] for k, v in total.items()}
+    for a, m in here:
+        if not a.base:
+            total = {k: v + m * a.values[k] for k, v in total.items()}
+    return base, {k: int(round(float(np.clip(v, 0 if k in ("sharp", "blur") else -100, 100)))) for k, v in total.items()}
 
 
 class Tuner:
@@ -119,7 +167,8 @@ class Tuner:
 
     def __init__(self, edit: Edit, width, height):
         self.width, self.height, self.k = width, height, width / REF
-        self.live = [a for a in edit.areas if a.on and any(a.values.values())]
+        self.copying = False
+        self.live = [a for a in edit.areas if a.works]
         mw = min(width, MASK_WIDTH)
         size = mw, max(round(height * mw / width), 1)
         self.masks = {a.id: area_mask(a, edit, size) for a in self.live if a.id == "eye" or a.manual}
@@ -134,14 +183,39 @@ class Tuner:
         t = np.float32([[s, 0, s / 2 - .5], [0, s, (top + .5) * s - .5]])
         return cv2.warpAffine(m, t, (self.width, rows), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
 
+    def blend(self, front, back, m, top=0, photo=None):
+        """Both layers with their settings, put together (0..1). front may be None where there is no insect.
+
+        photo(base): the photo itself, all of it with the look of that layer. Without it, copied areas only get their values."""
+        self.copying = photo is not None
+        res = self(back, "background", top) * (1 - m)
+        if front is not None:
+            res = res + self(front, "insect", top) * m
+        for area in self.live:
+            if not (area.base and photo):
+                continue
+            k = self._mask(area, top, m.shape[0])[..., None]
+            if not k.any():
+                continue
+            own = photo(area.base)
+            if area.base == "background":
+                own = back * (1 - m) + own * m
+            elif front is not None:
+                own = front * m + own * (1 - m)
+            res = res + (self(own, area, top) - res) * k
+        return res
+
     def __call__(self, rgb, layer, top=0):
-        """layer: 'insect' or 'background'. rgb is a strip that starts at row `top`."""
-        skip = {"insect": {"background"}, "background": {"insect", "eye"}}[layer]
-        areas = [a for a in self.live if a.id not in skip]
+        """layer: 'insect', 'background', or a copied Area. rgb is a strip that starts at row `top`."""
+        if isinstance(layer, Area):
+            areas = [a for a in self.live if a is layer or a.id == "all" or a.manual and not a.base]
+        else:
+            skip = {"insect": {"background"}, "background": {"insect", "eye"}}[layer]
+            areas = [a for a in self.live if a.id not in skip and not (a.base and self.copying)]
         if not areas:
             return rgb
         rows = rgb.shape[0]
-        masks = {a.id: self._mask(a, top, rows) for a in areas}
+        masks = {a.id: None if a is layer else self._mask(a, top, rows) for a in areas}
 
         def total(key):
             t = 0.
@@ -179,12 +253,18 @@ class Tuner:
         return np.clip(cv2.cvtColor(out, cv2.COLOR_LAB2RGB), 0, 1)
 
 
-def compose(insect, background, alpha, edit=None, spots=()):
-    """The whole edited photo (uint8) from its two finished layers."""
-    return heal(_compose(insect, background, alpha, edit), spots)
+def _photo(extra, a=0, z=None):
+    return extra and (lambda base: extra[base == "background"][a:z].astype(np.float32) / 255)
 
 
-def compose_strips(insect, background, alpha, edit, spots, stop):
+def compose(insect, background, alpha, edit=None, spots=(), extra=None):
+    """The whole edited photo (uint8) from its two finished layers.
+
+    extra: the whole photo with the insect's look and with the background's look, for copied areas."""
+    return heal(_compose(insect, background, alpha, edit, extra), spots)
+
+
+def compose_strips(insect, background, alpha, edit, spots, extra, stop):
     """compose() for a large picture, piece by piece. None when stop() turns true on the way."""
     h, w = alpha.shape
     tune = Tuner(edit, w, h) if edit and edit.changed else None
@@ -196,22 +276,20 @@ def compose_strips(insect, background, alpha, edit, spots, stop):
         end, a, z = min(y + 256, h), max(y - pad, 0), min(y + 256 + pad, h)
         m = alpha[a:z].astype(np.float32)[..., None] / 255
         if tune:
-            front, back = (tune(x[a:z].astype(np.float32) / 255, name, a) * 255 for x, name in ((insect, "insect"), (background, "background")))
+            res = tune.blend(*(x[a:z].astype(np.float32) / 255 for x in (insect, background)), m, a, _photo(extra, a, z)) * 255
         else:
-            front, back = insect[a:z], background[a:z]
-        out[y:end] = np.clip(front * m + back * (1 - m) + .5, 0, 255)[y - a:end - a]
+            res = insect[a:z] * m + background[a:z] * (1 - m)
+        out[y:end] = np.clip(res + .5, 0, 255)[y - a:end - a]
     return heal(out, spots)
 
 
-def _compose(insect, background, alpha, edit):
+def _compose(insect, background, alpha, edit, extra):
     a = alpha.astype(np.float32)[..., None] / (255 if alpha.dtype == np.uint8 else 1)
     if edit is None or not edit.changed:
         return (insect * a + background * (1 - a) + .5).astype(np.uint8)
     h, w = alpha.shape
-    t = Tuner(edit, w, h)
-    s = t(insect.astype(np.float32) / 255, "insect")
-    b = t(background.astype(np.float32) / 255, "background")
-    return (np.clip(s * a + b * (1 - a), 0, 1) * 255 + .5).astype(np.uint8)
+    res = Tuner(edit, w, h).blend(insect.astype(np.float32) / 255, background.astype(np.float32) / 255, a, 0, _photo(extra))
+    return (np.clip(res, 0, 1) * 255 + .5).astype(np.uint8)
 
 
 # ---- small flaws

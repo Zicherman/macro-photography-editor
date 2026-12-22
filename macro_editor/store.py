@@ -64,6 +64,7 @@ def _stroke(d):
 
 def _edit(d):
     areas = [edits.Area(a["id"], a["name"], a["on"], {k: a["values"].get(k, 0) for k in edits.KEYS},
-                        [_stroke(s) for s in a["strokes"]], a["soft"]) for a in d["areas"]]
+                        [_stroke(s) for s in a["strokes"]], a["soft"],
+                        a.get("base", ""), a.get("snap", False), a.get("shape", "")) for a in d["areas"]]
     g = dict(d["geometry"], rect=tuple(d["geometry"]["rect"]))
     return edits.Edit(areas, edits.Geometry(**g), [edits.Eye(**e) for e in d["eyes"]], d["eyes_sure"])

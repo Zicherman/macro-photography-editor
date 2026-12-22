@@ -51,6 +51,8 @@ def worker(pipe):
                 result = None
             elif kind == "sharpen":
                 result = session.sharp_layers(args["look"])
+            elif kind == "extra":
+                result = session.extra_layers(args["look"])
             else:
                 result = session.export_to(args["look"], args["target"], edit=args["edit"], spots=args["spots"],
                                            progress=lambda x: report("save", int(x * 100)))

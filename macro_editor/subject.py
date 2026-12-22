@@ -124,15 +124,15 @@ def upscale_layers(rgb, alpha, f, b, size=None):
     return a[..., 0], f + rest, b + rest
 
 
-def focus_map(rgb, alpha):
-    """0..1: how sharp each part of the insect is."""
+def focus_map(rgb, alpha, like=None):
+    """0..1: how sharp each part of the insect is. like: the area whose sharpest parts count as 1."""
     light = cv2.cvtColor(rgb.astype(np.float32), cv2.COLOR_RGB2GRAY)
     solid = (alpha > .9).astype(np.float32)
     if solid.sum() < 50:
         return np.zeros(alpha.shape, np.float32)
     e = np.abs(light - cv2.GaussianBlur(light, (0, 0), 1.6)) * cv2.erode(solid, np.ones((9, 9)))
     e = blur(e, 14) / np.maximum(blur(solid, 14), .15)
-    return np.clip(e / max(float(np.percentile(e[solid > 0], 92)), 1e-6), 0, 1).astype(np.float32)
+    return np.clip(e / max(float(np.percentile(e[(solid if like is None or (like > .9).sum() < 50 else like > .9) > 0], 92)), 1e-6), 0, 1).astype(np.float32)
 
 
 def _antennae(rgb, alpha, mask, size, inner):
@@ -274,6 +274,65 @@ def grow(rgb, mask, add, remove=None):
     out = cv2.resize(part.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
     inner = cv2.erode(out, _disc(4))                                            # the edge itself is left to refine()
     return (inner | add.astype(np.uint8)).astype(np.uint8)
+
+
+def snap(rgb, stroke, off=None, known=None):
+    """A rough painted mask, drawn in to the part it covers: what differs from the surroundings just outside it.
+
+    rgb: uint8. The masks are 0..1. off: where the eraser went. known: the insect as already found.
+    The stroke comes back as it was when nothing in it stands out, for example when it lies inside a larger part."""
+    solid = (stroke > .5).astype(np.uint8)
+    ys, xs = np.nonzero(solid)
+    if len(xs) == 0:
+        return stroke
+    h, w = stroke.shape
+    r = max(float(cv2.distanceTransform(cv2.copyMakeBorder(solid, 1, 1, 1, 1, cv2.BORDER_REPLICATE), cv2.DIST_L2, 3).max()), 1.5)
+    pad = int(r * 5) + 8
+    cut = np.s_[max(ys.min() - pad, 0):ys.max() + pad, max(xs.min() - pad, 0):xs.max() + pad]
+    solid = solid[cut]
+    lab = cv2.cvtColor(cv2.GaussianBlur(rgb[cut], (0, 0), .8).astype(np.float32) / 255, cv2.COLOR_RGB2LAB)
+    lab[..., 1:] *= 1.5
+    out = cv2.distanceTransform(1 - solid, cv2.DIST_L2, 5)
+    ring = ((out > max(r * .25, 2)) & (out < r * 2 + 4)).astype(np.float32)
+    if known is not None and ring[known[cut] < .3].sum() > 20:
+        ring[known[cut] >= .3] = 0
+    if ring.sum() < 20:
+        return stroke
+    # the surroundings, continued into the stroke; a second look leaves out what is not typical there
+    mixed = None
+    for _ in range(3):
+        share = blur(ring, r * 1.4) + 1e-6
+        near = np.dstack([blur(lab[..., i] * ring, r * 1.4) for i in range(3)]) / share[..., None]
+        away = np.linalg.norm(lab - near, axis=2)
+        spread = blur(away * ring, r * 1.4) / share
+        mixed = spread if mixed is None else mixed
+        ring = ring * (away < 1.6 * spread + 1)
+    there = solid > 0
+    if off is not None:
+        there &= off[cut] < .5
+    score = away / (spread + 1.5)
+    v = np.clip(score[there] * 10, 0, 255).astype(np.uint8)
+    level = max(cv2.threshold(v, 0, 1, cv2.THRESH_OTSU)[0] / 10 * .8, 1.6)
+    part = ((score > level) & there).astype(np.uint8)
+    part = cv2.morphologyEx(part, cv2.MORPH_CLOSE, _disc(max(int(r * .3), 1))) & there
+    n, label, stat, _ = cv2.connectedComponentsWithStats(part)
+    keep = [i for i in range(1, n) if stat[i, cv2.CC_STAT_AREA] > max(.02 * there.sum(), 6)]
+    part = np.isin(label, keep).astype(np.float32)
+    kept = part.sum() / there.sum()
+    if kept < .08:
+        return stroke
+    # where the surroundings are other legs or the body they say little: there the middle of the stroke is taken
+    busy = mixed > 1.7 * np.percentile(mixed[there], 35) + 2
+    if known is not None:
+        busy |= blur((known[cut] > .5).astype(np.float32), r) > .1
+    poor = blur(part, r * .8) < .45 * kept * blur(there.astype(np.float32), r * .8)
+    depth = cv2.distanceTransform(solid, cv2.DIST_L2, 5)
+    core = there & busy & poor & (depth > r * (1 - min(kept * 1.1, 1)))
+    part = np.maximum(part, core)
+    part = (cv2.morphologyEx(part.astype(np.float32), cv2.MORPH_CLOSE, _disc(max(int(r * .3), 1))) * there).astype(np.float32)
+    res = np.zeros_like(stroke)
+    res[cut] = cv2.GaussianBlur(part, (0, 0), .9)
+    return res
 
 
 SMALLER = .97   # how close in quality a larger outline must be to win over one inside it

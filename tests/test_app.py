@@ -335,3 +335,53 @@ def test_editor_shows_fine_detail(window, tmp_path):
     window.open_editor()
     assert ed.sharp is None                           # never the previous version's picture
     window.wait(lambda: ed.sharp is not None)
+
+
+def test_copy_brush(window, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    rgb = np.full((800, 1200, 3), 60, np.uint8)
+    rgb[200:600, 400:800] = 150
+    rgb[380:400, 850:1100] = 150                      # a leg that the detection missed
+    path = tmp_path / "leg.png"
+    Image.fromarray(rgb).save(path)
+    window.add([path])
+    shot, ed = window.shot(), window.editor
+    window.wait(lambda: len(shot.views) == 4 and not shot.busy)
+    window.choose_look("drama")
+    window.open_editor()
+    ed.set_value("light", 20)
+    ed.commit()
+    ed.start_copy()
+    assert ed.canvas.sampling
+    QTest.mouseClick(ed.canvas, Qt.MouseButton.LeftButton, pos=ed.canvas.at(.5, .5).toPoint())
+    assert not ed.canvas.sampling and ed.painting.base == "insect" and ed.painting.values["light"] == 20 and not ed.painting.strokes
+    ed.add_stroke(edits.Stroke([(.72, .4875), (.9, .4875)], .05))
+    ed.finish_paint(True)
+    window.wait(lambda: ed.fine_extra is not None and ed.full.shape[1] == 1200 and not ed.running and not ed.calm.isActive())
+    leg, below, body = ed.full[390, 960].astype(int), ed.full[412, 960].astype(int), ed.full[400, 600].astype(int)
+    assert abs(leg - body).max() < 30 and leg.mean() > below.mean() + 60     # the leg only, not what was painted round it
+    ed.undo()
+    assert not ed.edit.copies
+    ed.redo()
+    assert ed.edit.copies
+    ed.start_paint(None)                              # the other order: paint first, copy later
+    ed.add_stroke(edits.Stroke([(.72, .4875), (.9, .4875)], .05))
+    ed.finish_paint(True)
+    assert not ed.current().base and not ed.current().shape
+    ed.set_sampling(True)
+    QTest.mouseClick(ed.canvas, Qt.MouseButton.LeftButton, pos=ed.canvas.at(.5, .5).toPoint())
+    assert ed.current().id == "m2" and ed.current().base == "insect" and ed.current().shape and ed.current().values["light"] == 20
+    ed.undo()
+    ed.undo()
+    window.wait(lambda: not ed.running and not ed.calm.isActive() and ed.full.shape[1] == 1200)
+    window.close_editor()
+    window.write_edits()
+    kept = gui.Shot(path)
+    assert kept.edits["drama"].area("m1") == shot.edits["drama"].area("m1")
+    shot.look = "drama"
+    window.save_as(shot, tmp_path / "out.png")
+    window.wait(lambda: not window.saving)
+    out = np.asarray(Image.open(tmp_path / "out.png")).astype(int)
+    x, y, _w, _h = shot.edits["drama"].geometry.rect
+    assert np.abs(out[390 - round(y * 800), 960 - round(x * 1200)] - ed.full[390, 960]).max() <= 6       # the file is what the editor showed
