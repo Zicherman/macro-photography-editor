@@ -50,6 +50,7 @@ class Edit:
     geometry: Geometry
     eyes: list
     eye_size: float = .035
+    eyes_sure: bool = False   # False while the eye is only the program's guess
 
     def area(self, name):
         return next((a for a in self.areas if a.id == name), self.areas[0])
@@ -59,9 +60,9 @@ class Edit:
         return any(a.on and any(a.values.values()) for a in self.areas)
 
 
-def new_edit(rect, eye) -> Edit:
+def new_edit(rect, eye, eye_size=.035, sure=False) -> Edit:
     areas = [Area("all", "כל התמונה"), Area("insect", "החרק"), Area("eye", "העין"), Area("background", "הרקע")]
-    return Edit(areas, Geometry(tuple(rect)), [tuple(eye)] if eye else [])
+    return Edit(areas, Geometry(tuple(rect)), [tuple(eye)] if eye else [], eye_size, sure)
 
 
 # ---- masks

@@ -197,3 +197,44 @@ def test_fixing_the_outline_updates_all_versions(window, tmp_path):
     h, w = before.shape
     assert before[int(.1 * h), int(.12 * w)] < 10 and one.alpha[int(.1 * h), int(.12 * w)] > 200
     assert not ed.busy and np.array_equal(ed.live[2], one.alpha)
+
+
+def test_wheel_never_changes_a_slider_and_rows_stay_put(window, tmp_path):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    window.add([shot(tmp_path / "a.jpg")])
+    one, ed = window.shot(), window.editor
+    window.wait(lambda: len(one.views) == 4 and not one.busy)
+    window.open_editor()
+    s = ed.sliders["light"].slider
+    s.setFocus()
+    e = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(), QPoint(0, 240), Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(s, e)
+    assert s.value() == 0
+    QApplication.processEvents()
+    rows = [(id(r), r.geometry().getRect()) for r in ed.row_of.values()]
+    for v in range(-60, 60, 7):
+        s.setValue(v)
+        QApplication.processEvents()
+        assert [(id(r), r.geometry().getRect()) for r in ed.row_of.values()] == rows
+
+
+def test_first_click_replaces_the_guessed_eye(window, tmp_path):
+    window.add([shot(tmp_path / "a.jpg")])
+    one, ed = window.shot(), window.editor
+    window.wait(lambda: len(one.views) == 4 and not one.busy)
+    window.open_editor()
+    ed.choose("eye")
+    assert ed.eye_pick.isChecked() and len(ed.edit.eyes) == 1
+    ed.pick_eye(.25, .25)
+    assert ed.edit.eyes == [(.25, .25)] and one.eye == (.25, .25)
+    ed.pick_eye(.6, .6)
+    assert len(ed.edit.eyes) == 2
+
+
+@pytest.mark.parametrize("name, mode", [("x.png", "PNG"), ("x.jpeg", "JPEG"), ("x.jpg", "JPEG"), ("x.tif", "TIFF")])
+def test_saves_every_format(name, mode, tmp_path):
+    out = files.save(tmp_path / name, np.zeros((20, 30, 3), np.uint8))
+    with Image.open(out) as im:
+        assert im.format == mode and im.size == (30, 20)

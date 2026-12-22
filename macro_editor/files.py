@@ -199,7 +199,9 @@ def save(path, rgb8_or_16, exif=None, quality=95):
     else:
         icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
         extra = {"exif": exif} if exif else {}
-        Image.fromarray(rgb8_or_16).save(path, quality=quality, subsampling=0, icc_profile=icc, **extra)
+        if path.suffix.lower() != ".png":
+            extra.update(quality=quality, subsampling=0)
+        Image.fromarray(rgb8_or_16).save(path, icc_profile=icc, **extra)
     return path
 
 

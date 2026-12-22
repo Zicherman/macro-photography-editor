@@ -88,6 +88,7 @@ class Shot:
         self.edits = {}         # look -> Edit, once it was opened for editing
         self.fix = []           # strokes that correct the insect's outline
         self.eye, self.facing = None, 0
+        self.eye_size, self.eye_sure = .035, False
         self.frame = (0, 0, 1, 1)
         self.found, self.error, self.look = True, None, "natural"
         self.busy, self.stage = False, ""
@@ -375,7 +376,8 @@ class Window(QMainWindow):
         if name == "opened":
             shot.original = (np.clip(value, 0, 1) * 255 + .5).astype(np.uint8)
         elif name == "eye":
-            eye, shot.found, shot.frame, shot.alpha = value
+            eye, size, shot.found, shot.frame, shot.alpha = value
+            shot.eye_size = size if not shot.eye else shot.eye_size
             shot.eye = shot.eye or eye
         elif name == "view":
             shot.views[value[0]] = value[1]
@@ -412,7 +414,9 @@ class Window(QMainWindow):
     def move_eye(self, x, y):
         shot = self.shot()
         if shot and shot.eye:
-            shot.eye = (x, y)
+            shot.eye, shot.eye_sure = (x, y), True
+            for e in shot.edits.values():
+                e.eyes, e.eyes_sure = [(x, y)], True
             shot.pictures.clear()
             self.refresh()
 
@@ -430,7 +434,7 @@ class Window(QMainWindow):
             return
         look = shot.look
         if look not in shot.edits:
-            e = shot.edits[look] = edits.new_edit(shot.suggest(look), shot.eye)
+            e = shot.edits[look] = edits.new_edit(shot.suggest(look), shot.eye, shot.eye_size, shot.eye_sure)
             whole = e.geometry.rect == (0, 0, 1, 1)
             e.geometry.ratio = "original" if whole or not LOOKS[look].portrait else "4:5"
         self.editor.open(shot, look, shot.edits[look])
@@ -439,6 +443,13 @@ class Window(QMainWindow):
     def edit_changed(self):
         shot = self.shot()
         shot.pictures.pop(self.editor.look, None)
+        e = self.editor.edit
+        if e.eyes and e.eyes_sure and e.eyes[0] != shot.eye:  # the other versions and the suggested crops follow
+            shot.eye, shot.eye_sure = e.eyes[0], True
+            shot.pictures.clear()
+            for other in shot.edits.values():
+                if other is not e:
+                    other.eyes, other.eyes_sure = list(e.eyes), True
 
     def close_editor(self):
         self.editor.commit()
@@ -508,12 +519,12 @@ class Window(QMainWindow):
             return
         folder = Path(self.settings.value("save", "") or shot.path.parent)
         start = files.free_name(folder / f"{shot.path.stem} - {LOOKS[shot.look].name}.jpg")
-        name, kind = QFileDialog.getSaveFileName(self, "שמירת הגרסה", str(start), "JPEG (*.jpg);;TIFF 16 bit (*.tif)",
+        name, kind = QFileDialog.getSaveFileName(self, "שמירת הגרסה", str(start), "JPEG - לשיתוף ולהדפסה (*.jpg);;PNG - בלי דחיסה שפוגעת באיכות (*.png);;TIFF 16 bit - להמשך עריכה (*.tif)",
                                                  options=QFileDialog.Option.DontConfirmOverwrite)
         if name:
             target = Path(name)
-            if target.suffix.lower() not in {".jpg", ".jpeg", ".tif", ".tiff"}:
-                target = target.with_name(target.name + (".tif" if "tif" in kind else ".jpg"))
+            if target.suffix.lower() not in {".jpg", ".jpeg", ".png", ".tif", ".tiff"}:
+                target = target.with_name(target.name + (".tif" if "tif" in kind else ".png" if "png" in kind else ".jpg"))
             self.settings.setValue("save", str(target.parent))
             self.save_as(shot, target)
 

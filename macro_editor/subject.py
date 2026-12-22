@@ -135,10 +135,87 @@ def focus_map(rgb, alpha):
     return np.clip(e / max(float(np.percentile(e[solid > 0], 92)), 1e-6), 0, 1).astype(np.float32)
 
 
-def guess_eye(focus, alpha):
-    """Best guess: the sharpest spot. Often right, not always, so the app asks for confirmation."""
-    y, x = np.unravel_index(np.argmax(blur(focus * (alpha > .9).astype(np.float32), 20)), alpha.shape)
-    return x / alpha.shape[1], y / alpha.shape[0]
+def _antennae(rgb, alpha, mask, size, inner):
+    """(x, y, strength) where thin free-ended lines leave the body; antennae are the longest and thinnest."""
+    k = 700 / size
+    small = cv2.resize(rgb, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+    to = small.shape[1::-1]
+    a, m = fit(alpha, to), fit(mask, to)
+    whole = ((reach(small, a, m) > 0) | (a > .4)).astype(np.uint8)
+    n, label, stat, _ = cv2.connectedComponentsWithStats(cv2.morphologyEx(whole, cv2.MORPH_OPEN, _disc(11)))
+    if n < 2:
+        return []
+    body = (label == 1 + stat[1:, 4].argmax()).astype(np.uint8)
+    away = cv2.distanceTransform(1 - body, cv2.DIST_L2, 5)
+    n, label, stat, _ = cv2.connectedComponentsWithStats(whole & (1 - cv2.dilate(body, _disc(3))))
+    out = []
+    for i in range(1, n):
+        x, y, w, h, area = stat[i]
+        if area < 60 or (not inner[0] and x <= 1) or (not inner[1] and y <= 1) or (not inner[2] and x + w >= to[0] - 1) or (not inner[3] and y + h >= to[1] - 1):
+            continue  # it leaves the photo, so its free end is unknown
+        ys, xs = np.nonzero(label == i)
+        d = away[ys, xs]
+        length = float(d.max() - d.min())
+        if d.min() < 14 and length > 45:
+            out.append((xs[d.argmin()] / to[0], ys[d.argmin()] / to[1], length * float(np.hypot(w, h)) / area))
+    return out
+
+
+def _round_shapes(light, radii):
+    """How much each point looks like the centre of a disc, dark or bright."""
+    gx, gy = cv2.Sobel(light, cv2.CV_32F, 1, 0), cv2.Sobel(light, cv2.CV_32F, 0, 1)
+    size = np.hypot(gx, gy) + 1e-6
+    h, w = light.shape
+    ys, xs = np.nonzero(size > np.percentile(size, 60))
+    ux, uy = gx[ys, xs] / size[ys, xs], gy[ys, xs] / size[ys, xs]
+    side = ((np.arctan2(uy, ux) + np.pi) / (2 * np.pi) * 8).astype(int) % 8
+    best, size_of = np.zeros((h, w), np.float32), np.zeros((h, w), np.float32)
+    for r in radii:
+        for sign in (-1, 1):
+            px, py = np.round(xs + sign * ux * r).astype(int), np.round(ys + sign * uy * r).astype(int)
+            ok = (px >= 0) & (py >= 0) & (px < w) & (py < h)
+            votes = []
+            for d in range(8):  # by direction, so that one straight edge does not count as a circle
+                q = ok & (side == d)
+                v = np.bincount(py[q] * w + px[q], minlength=w * h).reshape(h, w).astype(np.float32)
+                votes.append(cv2.GaussianBlur(v, (0, 0), max(r * .22, 1)))
+            v = np.sort(np.array(votes), 0)[2:6].mean(0) * r
+            size_of = np.where(v > best, r, size_of)
+            best = np.maximum(best, v)
+    return best, size_of
+
+
+def guess_eye(rgb, alpha, mask, focus, frame):
+    """Best guess for the eye, as (x, y, radius / width): a round, sharp shape near the place the antennae grow from."""
+    h, w = alpha.shape
+    size = max(frame[2] * w, frame[3] * h, 60)
+    x0, y0 = int(max(frame[0] * w - .08 * size, 0)), int(max(frame[1] * h - .08 * size, 0))
+    x1, y1 = int(min((frame[0] + frame[2]) * w + .08 * size, w)), int(min((frame[1] + frame[3]) * h + .08 * size, h))
+    edges = x0 > 0, y0 > 0, x1 < w, y1 < h
+    rgb, alpha, mask, focus = (v[y0:y1, x0:x1] for v in (rgb, alpha, mask, focus))
+    k = 520 / size
+    small = cv2.resize(rgb, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+    to = small.shape[1::-1]
+    a, f = fit(alpha, to), fit(focus, to)
+    light = np.sqrt(np.clip(cv2.cvtColor(np.clip(small, 0, 1).astype(np.float32), cv2.COLOR_RGB2GRAY), 0, 1))
+    inside = (blur((a > .5).astype(np.float32), 4) > .8).astype(np.uint8)
+    solid = cv2.morphologyEx(inside, cv2.MORPH_OPEN, _disc(12))  # not on a leg or an antenna
+    n, label, stat, _ = cv2.connectedComponentsWithStats(solid)
+    solid = np.isin(label, [i for i in range(1, n) if stat[i, 4] > .02 * inside.sum()]).astype(np.uint8)
+    inside = (solid if solid.any() else inside).astype(np.float32)
+    if not inside.any():
+        return .5, .5, .035
+    score, radius = _round_shapes(cv2.GaussianBlur(light, (0, 0), 1.5), (9, 12, 15, 19, 24, 30))
+    score = score * inside * (.3 + f)
+    roots = _antennae(rgb, alpha, mask, size, edges)
+    if roots:
+        gx, gy = np.arange(to[0], dtype=np.float32)[None], np.arange(to[1], dtype=np.float32)[:, None]
+        top = max(r[2] for r in roots)
+        near = sum((r[2] / top) ** 1.5 * np.exp(-((gx - r[0] * to[0]) ** 2 + (gy - r[1] * to[1]) ** 2) / (.13 * 520) ** 2) for r in roots)
+        score = score * (.12 + near)
+    y, x = np.unravel_index(np.argmax(score), score.shape)
+    return (float((x / to[0] * (x1 - x0) + x0) / w), float((y / to[1] * (y1 - y0) + y0) / h),
+            float(np.clip(radius[y, x] * .9 / k / w, .006, .12)))
 
 
 def reach(rgb, alpha, mask):
@@ -156,8 +233,8 @@ def reach(rgb, alpha, mask):
     k = _disc(7)
     line = np.maximum(cv2.morphologyEx(light, cv2.MORPH_TOPHAT, k), cv2.morphologyEx(light, cv2.MORPH_BLACKHAT, k)).astype(np.float32)
     line = line / (12 + .25 * blur(light.astype(np.float32), 20))           # a faint line counts on a dark background
-    near = cv2.dilate(body, _disc(max(int(max(bw, bh) * .45), 12)))
-    thin = ((line > .42) & (near > 0) & (body == 0)).astype(np.uint8)
+    near = cv2.distanceTransform(1 - body, cv2.DIST_L2, 5) <= max(max(bw, bh) * .45, 12)
+    thin = ((line > .42) & near & (body == 0)).astype(np.uint8)
     thin = cv2.morphologyEx(thin, cv2.MORPH_CLOSE, _disc(3))
     n, label, stat, _ = cv2.connectedComponentsWithStats(thin)
     touch = np.unique(label[cv2.dilate(body, _disc(6)) > 0])

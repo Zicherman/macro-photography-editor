@@ -267,6 +267,48 @@ class _Compose(QRunnable):
         self.done.ready.emit(self.number, edits.compose(*self.args))
 
 
+class Slider(QSlider):
+    """The wheel scrolls the panel; it never changes a value."""
+
+    def wheelEvent(self, e):
+        e.ignore()
+
+
+class AreaRow(QFrame):
+    """One line in the list of areas. Kept and repainted, so nothing jumps while a slider moves."""
+
+    def __init__(self, area, choose, toggle, remove):
+        super().__init__()
+        self.shown = None
+        line = QHBoxLayout(self)
+        line.setContentsMargins(6, 1, 2, 1)
+        line.setSpacing(0)
+        self.name = button(area.name, act=lambda: choose(area.id))
+        self.eye = button("", tip="כיבוי האזור", act=lambda: toggle(area.id))
+        self.bin = button("", tip="מחיקת האזור", act=lambda: remove(area.id)) if area.manual else None
+        line.addWidget(self.name, 1)
+        line.addWidget(self.eye)
+        if self.bin:
+            line.addWidget(self.bin)
+        self.setFixedHeight(42)
+
+    def show_area(self, area, selected):
+        state = area.name, area.on, selected, any(area.values.values())
+        if state == self.shown:
+            return
+        self.shown = state
+        ink = "#1c1c1c" if selected else "#ededed" if area.on else "#a8a8a8"
+        self.setStyleSheet(f"QFrame {{ background: {YELLOW if selected else '#333333'}; border-radius: 6px; }}"
+                           f"QPushButton {{ border: 1px solid transparent; background: transparent; padding: 7px; color: {ink}; }}"
+                           "QPushButton:hover { background: rgba(255,255,255,40); } QPushButton:focus { border-color: white; }")
+        self.name.setStyleSheet("text-align: right; font-size: 16px;")
+        self.name.setText(area.name + (" •" if state[3] else ""))
+        self.eye.setIcon(icon("eye" if area.on else "hidden", "#1c1c1c" if selected else "#ededed"))
+        self.eye.setToolTip("כיבוי האזור" if area.on else "הפעלת האזור")
+        if self.bin:
+            self.bin.setIcon(icon("delete", "#1c1c1c" if selected else "#ededed"))
+
+
 class Labeled(QWidget):
     """A slider with its name and value; double click on the name returns it to zero."""
     moved = Signal(int)
@@ -278,7 +320,7 @@ class Labeled(QWidget):
         self.name, self.number = QLabel(name), QLabel("0")
         self.name.setToolTip("לחיצה כפולה מאפסת")
         self.number.setObjectName("quiet")
-        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider = Slider(Qt.Orientation.Horizontal)
         self.slider.setRange(low, high)
         self.slider.setAccessibleName(name)
         grid = QGridLayout(self)
@@ -289,7 +331,7 @@ class Labeled(QWidget):
         grid.addWidget(self.slider, 1, 0, 1, 2)
         self.slider.valueChanged.connect(self._changed)
         self.slider.sliderReleased.connect(self.settled)
-        self.timer = QTimer(self, singleShot=True, interval=400)  # wheel and keys have no "released"
+        self.timer = QTimer(self, singleShot=True, interval=400)  # arrow keys have no "released"
         self.timer.timeout.connect(self.settled)
 
     def _changed(self, v):
@@ -408,7 +450,7 @@ class Editor(QWidget):
 
     def _color(self):
         page, box = self._page()
-        self.rows = QVBoxLayout()
+        self.rows, self.row_of = QVBoxLayout(), {}
         self.rows.setSpacing(4)
         box.addLayout(self.rows)
         box.addWidget(button("סימון אזור חדש ביד", "add", act=lambda: self.start_paint(None)))
@@ -416,7 +458,7 @@ class Editor(QWidget):
         eye = QVBoxLayout(self.eye_row)
         eye.setContentsMargins(0, 0, 0, 0)
         self.eye_pick = button("סימון העין בתמונה", "eye", check=True)
-        self.eye_pick.toggled.connect(lambda _on: self.refresh_canvas())
+        self.eye_pick.toggled.connect(self.show_eye_hint)
         self.eye_size = Labeled("גודל העין", 5, 120)
         self.eye_size.moved.connect(self.set_eye_size)
         self.eye_size.settled.connect(self.commit)
@@ -605,7 +647,7 @@ class Editor(QWidget):
 
     def choose(self, name):
         self.selected = name
-        self.eye_pick.setChecked(False)
+        self.eye_pick.setChecked(name == "eye" and not self.edit.eyes_sure)  # a guess is shown for approval
         self.refresh()
 
     def toggle(self, name):
@@ -626,11 +668,20 @@ class Editor(QWidget):
     def pick_eye(self, x, y):
         eyes, r = self.edit.eyes, self.edit.eye_size
         shape = self.live[2].shape
+        if not self.edit.eyes_sure:       # the first click replaces the guess
+            eyes = []
+        self.edit.eyes_sure = True
         hit = next((e for e in eyes if np.hypot(e[0] - x, (e[1] - y) * shape[0] / shape[1]) < r), None)
         self.edit.eyes = [e for e in eyes if e is not hit] if hit else eyes + [(x, y)]
         self.commit()
         self.refresh_canvas()
         self.render()
+
+    def show_eye_hint(self, on):
+        if not self.busy:
+            self.status.setText("" if not on else "לוחצים על העין בתמונה. אפשר לסמן יותר מעין אחת, ולחיצה על עיגול מסירה אותו."
+                                if self.edit.eyes_sure else "העיגול הוא ניחוש. אם הוא לא על העין, לוחצים עליה.")
+        self.refresh_canvas()
 
     def set_eye_size(self, v):
         self.edit.eye_size = v / 1000
@@ -815,32 +866,19 @@ class Editor(QWidget):
         self.fix_reset.setEnabled(bool(self.shot and self.shot.fix or self.fix_strokes) and not self.busy)
 
     def refresh_rows(self):
-        while self.rows.count():
-            old = self.rows.takeAt(0).widget()
-            old.hide()
-            old.deleteLater()
+        ids = [a.id for a in self.edit.areas]
+        if list(self.row_of) != ids:
+            for name in [n for n in self.row_of if n not in ids]:
+                row = self.row_of.pop(name)
+                self.rows.removeWidget(row)
+                row.hide()
+                row.deleteLater()
+            for a in self.edit.areas:
+                if a.id not in self.row_of:
+                    self.row_of[a.id] = AreaRow(a, self.choose, self.toggle, self.remove)
+                    self.rows.addWidget(self.row_of[a.id])
         for a in self.edit.areas:
-            on = a.id == self.selected
-            row = QFrame()
-            row.setStyleSheet(f"QFrame {{ background: {YELLOW if on else '#333333'}; border-radius: 6px; }}"
-                              f"QPushButton {{ border: 0; background: transparent; padding: 8px; color: {'#1c1c1c' if on else '#ededed' if a.on else '#a8a8a8'}; }}"
-                              "QPushButton:hover { background: rgba(255,255,255,40); } QPushButton:focus { border: 1px solid white; }")
-            line = QHBoxLayout(row)
-            line.setContentsMargins(6, 1, 2, 1)
-            line.setSpacing(0)
-            used = any(a.values.values())
-            name = button(a.name + (" •" if used else ""), act=lambda k=a.id: self.choose(k))
-            name.setStyleSheet("text-align: right; font-size: 16px;" + ("font-weight: 600;" if on else ""))
-            line.addWidget(name, 1)
-            dark = "#1c1c1c" if on else "#ededed"
-            eye = button("", tip="כיבוי האזור" if a.on else "הפעלת האזור", act=lambda k=a.id: self.toggle(k))
-            eye.setIcon(icon("eye" if a.on else "hidden", dark))
-            line.addWidget(eye)
-            if a.manual:
-                bin_ = button("", tip="מחיקת האזור", act=lambda k=a.id: self.remove(k))
-                bin_.setIcon(icon("delete", dark))
-                line.addWidget(bin_)
-            self.rows.addWidget(row)
+            self.row_of[a.id].show_area(a, a.id == self.selected)
 
     def refresh_canvas(self):
         if self.edit is None or self.small is None:

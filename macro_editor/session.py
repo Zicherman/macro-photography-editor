@@ -24,7 +24,7 @@ class Session:
         self.mask = subject.detect(self.small, lambda share: step("download %d" % (share * 100), self))
         step("found", self)
         self.facing = 0
-        self.eye = None
+        self.eye, self.eye_size = None, .035
         self.fix = None
         self.refine([])
 
@@ -50,7 +50,8 @@ class Session:
         base = self.mask if not fix else self.alpha
         self.frame = looks.bounds(subject.reach(self.small, self.alpha, np.minimum(base, 1)).astype(np.float32))
         if self.eye is None:
-            self.eye = subject.guess_eye(self.focus, self.alpha)
+            *eye, self.eye_size = subject.guess_eye(self.small, self.alpha, self.mask, self.focus, self.frame)
+            self.eye = tuple(eye)
         self.fix = list(fix)
         self._layers = None
 

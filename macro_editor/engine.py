@@ -45,7 +45,7 @@ def worker(pipe):
                 report("fixing")
                 session.refine(args["fix"])
             if kind == "analyse":
-                report("eye", (session.eye, session.found_insect, session.frame, session.view_alpha()))
+                report("eye", (session.eye, session.eye_size, session.found_insect, session.frame, session.view_alpha()))
                 for look in LOOKS:
                     report("view", (look, session.view_layers(look)))
                 result = None
